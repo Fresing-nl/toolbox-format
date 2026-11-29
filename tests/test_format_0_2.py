@@ -831,3 +831,18 @@ def test_r5_an_old_waiting_status_is_no_fault_for_the_checker(box):
     _left_waiting(box, JOB2, 3)
     rep = check(box)
     assert rep.items == [], rep.text()
+
+
+def test_r2_review_an_entry_with_far_more_packed_bytes_than_its_size_is_never_read(tmp_path, monkeypatch):
+    """found by the review of round 3: a small entry naming a huge packed size made both read it all into memory"""
+    from tbf import detect as D
+    p = tmp_path / "big.zip"
+    p.write_bytes(b"PK\x03\x04" + b"\0" * 4000)
+    reads = []
+    monkeypatch.setattr(D, "_read_at", lambda *a: reads.append(a) or b"")
+    for csize, read in ((100 + 0 + 64, True), (100 + 64 + 1, False), (2**40, False)):
+        reads.clear()
+        with open(p, "rb") as fh:
+            assert D.zip_read(fh, p.stat().st_size, {"flags": 0, "method": 8, "crc": 0, "csize": csize, "usize": 100,
+                                                     "offset": 0}) is None
+        assert bool(reads) is read, csize

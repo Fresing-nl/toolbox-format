@@ -293,8 +293,8 @@ def zip_index(fh, size: int) -> dict[str, dict] | None:
 def zip_read(fh, size: int, ent: dict) -> bytes | None:
     """the bytes of one entry (stored or deflated, not encrypted, CRC checked), or None; an OSError is passed on"""
     try:
-        if ent["flags"] & 1 or ent["method"] not in (0, 8):
-            return None
+        if ent["flags"] & 1 or ent["method"] not in (0, 8) or ent["csize"] > ent["usize"] + (ent["usize"] >> 10) + 64:
+            return None                         # more packed bytes than deflate ever needs: never read (5.2, step 7)
         h = _read_at(fh, size, ent["offset"], 30)
         if len(h) < 30 or h[:4] != b"PK\x03\x04":
             return None

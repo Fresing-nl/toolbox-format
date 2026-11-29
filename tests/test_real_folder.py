@@ -121,10 +121,9 @@ def hold_open(path: Path):
 
 WRITE = """async ([me, id]) => {
   const box = await ToolboxFolder.open(window._root, me), folder = await box._job(me, id), out = {};
-  try {                                                     // what Chrome itself does
-    const w = await (await folder.getFileHandle('status.json')).createWritable();
-    await w.write('{}'); await w.close(); out.raw = 'written';
-  } catch (e) { out.raw = e.name; }
+  const w = await (await folder.getFileHandle('status.json')).createWritable();
+  try { await w.write('{}'); await w.close(); out.raw = 'written'; }   // what Chrome itself does
+  catch (e) { out.raw = e.name; try { await w.abort(); } catch (e2) { /* closed already */ } }
   try { out.working = await box.writeStatus(id, 'working', { fraction: 0.5, text: 'while held' }); }   // the rule: never throws
   catch (e) { out.working = 'threw ' + e.name; }
   ToolboxFolder.settings.finalPatience = 1;

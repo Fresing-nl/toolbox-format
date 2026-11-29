@@ -155,15 +155,17 @@ def write_manifest(root: Path, manifest: dict):
 
 
 def read_tool(root: Path, tool_id: str) -> dict | None:
-    """another tool's manifest, or None when it is missing, broken or of another version"""
+    """another tool's manifest, or None when it is missing, broken or of another version. Raises OSError when it is
+    there but cannot be read right now (another program holds it): that says nothing about it (section 2)."""
     path = root / "tools" / tool_id / "toolbox.json"
     if not is_tool_id(tool_id) or not path.is_file():
         return None
-    return check_manifest(path, Report(tool_id), load_types(), folder=tool_id, strict=False)
+    return check_manifest(path, Report(tool_id), load_types(), folder=tool_id, strict=False, read_errors=True)
 
 
 def all_types(root: Path) -> list[dict]:
-    """the built-in types followed by every tool's own, as section 5.3 orders them"""
+    """the built-in types followed by every tool's own, as section 5.3 orders them. Raises OSError when a manifest
+    cannot be read right now: without it a tool's own type would look unknown (and a job wrong-type)."""
     own: dict[str, dict] = {}
     clash = set()
     tools = root / "tools"
@@ -202,7 +204,8 @@ def remove_alive(root: Path, me: str):
 def send(root: Path, sender: str, to: str, action: str, files: list[Path], ret: str | None = None,
          title: str | None = None, options: dict | None = None, reply_to: dict | None = None) -> str:
     """Write a job into ``to``'s inbox (section 6.2) and return its id. Raises ValueError when the receiver does
-    not take it – nothing is written then."""
+    not take it – nothing is written then. Raises OSError when a manifest or a file cannot be read right now: try
+    again later (no verdict, section 2)."""
     tool = read_tool(root, to)
     if tool is None:
         raise ValueError(f"{to} has no readable manifest in the Toolbox folder")
@@ -276,11 +279,6 @@ def _status_doc(job: str, state: str, fraction=None, text=None, code=None, reply
         if value is not None:
             doc[key] = value
     return doc
-
-
-def _read_own_status(root: Path, me: str, job: str) -> dict | None:
-    path = root / "tools" / me / "inbox" / job / "status.json"
-    return read_doc(path, "status-0", Report(""), "", strict=False) if path.is_file() else None
 
 
 def is_left(status: dict | None, at: datetime | None = None) -> bool:
@@ -429,7 +427,11 @@ def take(root: Path, manifest: dict, folder: Path) -> tuple[dict, list[tuple[str
     action = next((a for a in manifest["actions"] if a["id"] == job["action"]), None)
     if action is None:
         raise JobProblem("unknown-action", f"{manifest['name']} has no action {job['action']}")
-    types, out, seen = all_types(root), [], set()
+    try:
+        types = all_types(root)
+    except OSError as e:
+        raise FileNotFoundError(f"a tool's manifest cannot be read right now ({e.strerror or e})") from None
+    out, seen = [], set()
     for f in job["files"]:
         why = name_problem(f["name"])
         if why or capitals(f["name"]) in seen:
@@ -470,11 +472,19 @@ def write_status(root: Path, me: str, job: str, state: str, fraction: float | No
     the status is read just before, and False returned when it is final already.
     Windows refuses the write while another program reads status.json (section 2). A status that is not final
     (waiting, working) is then not written now: False, and the next update writes it – a job never stops for it.
-    A final status keeps trying for 2 seconds, then raises PermissionError: write it again at the next look."""
-    old = _read_own_status(root, me, job)
+    A final status keeps trying for 2 seconds, then raises PermissionError: write it again at the next look. The
+    same when status.json cannot be read right now (it might be final): not final – False; final – PermissionError."""
+    path = root / "tools" / me / "inbox" / job / "status.json"
+    try:
+        old = parse_doc(path.read_bytes(), "status-0", Report(""), "", strict=False)
+    except FileNotFoundError:
+        old = None
+    except OSError as e:                        # cannot be read right now: it may be final – never a verdict (2)
+        if state in FINAL:
+            raise PermissionError(e.errno, f"status.json cannot be read right now ({e.strerror or e})") from None
+        return False
     if old is not None and old["state"] in FINAL:
         return False
-    path = root / "tools" / me / "inbox" / job / "status.json"
     doc = _status_doc(job, state, fraction=fraction, text=text, code=code, reply=reply)
     if state in FINAL:
         write_json(path, doc, patience=FINAL_PATIENCE)
@@ -493,6 +503,8 @@ def wants_cancel(root: Path, me: str, job: str) -> bool:
 def send_reply(root: Path, manifest: dict, job: dict, files: list[Path], text: str | None = None) -> str | None:
     """Section 7.2: send the result back as a job when the first job asked for it and the sender can take it, then
     write the first job's status "done". Returns the reply job's id, or None when the result stays here.
+    Raises OSError, with nothing written, when the sender's manifest or a result file cannot be read right now: call
+    it again at the next look (the result is not dropped for a moment's read error).
     When the status "done" cannot be written right now (Windows refuses, see write_status), the PermissionError
     carries the reply's id as ``.reply`` and ``.text``: write the status again with them; never send twice."""
     me, reply = manifest["id"], None

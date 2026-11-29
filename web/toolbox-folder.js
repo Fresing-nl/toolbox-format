@@ -448,6 +448,7 @@
   async function zipRead(file, ent) {
     try {
       if (ent.flags & 1 || (ent.method !== 0 && ent.method !== 8)) return null;
+      if (ent.csize > ent.usize + Math.floor(ent.usize / 1024) + 64) return null;   // more than deflate ever needs: never read (5.2, step 7)
       const h = await readBytes(file.slice(ent.offset, ent.offset + 30));
       if (h.length < 30 || u32(h, 0) !== 0x04034b50) return null;
       const start = ent.offset + 30 + u16(h, 26) + u16(h, 28);
@@ -645,21 +646,23 @@
       return { manifest, open };
     }
 
-    /** every tool of the folder with a usable manifest: [{ manifest, open }] */
-    async all() {
+    /** every tool of the folder with a usable manifest: [{ manifest, open }]. With strict = true a manifest that
+        cannot be read right now throws TbError 'not-complete' instead of being skipped (as types() needs it). */
+    async all(strict = false) {
       const out = [];
       for (const [name, h] of await entries(this.tools)) {
         if (h.kind !== 'directory' || !isToolId(name)) continue;
-        try { const t = await this.tool(name); if (t) out.push(t); } catch (e) { /* skip a broken one */ }
+        try { const t = await this.tool(name); if (t) out.push(t); } catch (e) { if (strict && !(e instanceof TbError && e.code !== 'not-complete')) throw e; }   // skip a broken one
       }
       return out;
     }
 
     /** the built-in types followed by every tool's own, ordered by id; a type two tools define differently is left out
-        (the order of the keys is no difference) */
+        (the order of the keys is no difference). TbError 'not-complete' when a manifest cannot be read right now:
+        without it a tool's own type would look unknown. */
     async types() {
       const own = new Map(), clash = new Set();
-      for (const { manifest } of await this.all()) for (const t of manifest.types || []) {
+      for (const { manifest } of await this.all(true)) for (const t of manifest.types || []) {
         if (own.has(t.id) && canonical(own.get(t.id)) !== canonical(t)) clash.add(t.id);
         if (!own.has(t.id)) own.set(t.id, t);
       }
@@ -788,12 +791,15 @@
         when it says no – or job.json cannot be read – nothing is written and false is returned: the job stays for
         the copy that can, and is cleaned up after 30 days when none ever does (7.4). */
     async takeUp(jobId, state, extra = {}, at = Date.now(), mine = null) {
-      if (!isLeft(await this._status(jobId), at)) return false;
+      const seen = await this._status(jobId);
+      if (!isLeft(seen, at)) return false;
       if (mine) {
         const folder = await this._job(this.me, jobId);
         let job = null;
         try { job = folder && await readDoc(folder, 'job.json', 'job'); } catch (e) { job = null; }
         if (!job || !await mine(job)) return false;
+        const again = await this._status(jobId);              // mine() may take a while: another copy may have taken it up
+        if (!again || canonical(again) !== canonical(seen)) return false;
       }
       return this.writeStatus(jobId, state, extra);
     }
@@ -847,11 +853,15 @@
         and false returned when it is final already.
         Another program may hold status.json (Windows refuses the write, section 2). A status that is not final
         (waiting, working) is then not written now: false, and the next update writes it – a job never stops for
-        it. A final status keeps trying for 2 seconds, then throws: write it again at the next look. */
+        it. A final status keeps trying for 2 seconds, then throws: write it again at the next look. The same when
+        status.json cannot be read right now (it might be final): not final – false; final – the read error. */
     async writeStatus(jobId, state, extra = {}) {
       const folder = await this._job(this.me, jobId);
       if (!folder) return false;
-      const old = await this._status(jobId);
+      let old = null;
+      try { old = await readDoc(folder, 'status.json', 'status'); } catch (e) {
+        if (!(e instanceof TbError)) { if (FINAL.includes(state)) throw e; return false; }   // cannot be read now: it may be final (2)
+      }
       if (old && FINAL.includes(old.state)) return false;
       const doc = { format: 'toolbox-status', version: VERSION, job: jobId, state, updated: now() };
       const more = state === 'failed' && (extra.code === undefined || extra.code === null) ? { ...extra, code: 'error' } : extra;
@@ -864,13 +874,17 @@
     async wantsCancel(jobId) { const folder = await this._job(this.me, jobId); return !!folder && !!await fileOf(folder, 'cancel.json'); }
 
     /** 7.2: send the result back as a job when the first job asked for it, then write its status 'done'.
-        Returns the reply job's id, or null when the result stays here. When the status 'done' cannot be written
+        Returns the reply job's id, or null when the result stays here. Throws, with nothing written, when the
+        sender's manifest or a result file cannot be read right now: call it again later. When the status 'done' cannot be written
         right now (see writeStatus), the error carries the reply's id as .reply and .text: write the status again
         with them; never send twice. */
     async sendReply(job, files, text) {
       let reply = null;
       if ('return' in job && files.length && await this._tool(job.from)) {
-        try { reply = await this.send({ to: job.from, action: job.return, files, title: job.title, replyTo: { tool: this.me, job: job.job } }); } catch (e) { text = `Done, but the result could not be sent back: ${e.message}`; }
+        try { reply = await this.send({ to: job.from, action: job.return, files, title: job.title, replyTo: { tool: this.me, job: job.job } }); } catch (e) {
+          if (!(e instanceof TbError) || e.code === 'not-complete') throw e;   // cannot be read right now: nothing written, call again later
+          text = `Done, but the result could not be sent back: ${e.message}`;
+        }
       }
       try { await this.writeStatus(job.job, 'done', { text, reply }); } catch (e) { if (e && typeof e === 'object') { e.reply = reply; e.text = text; } throw e; }
       return reply;
@@ -928,6 +942,7 @@
       if (f && f.size === 0) throw new TbError('not-complete', `${FOLDER_FILE} is empty: being written`);
       marker = f && await readDoc(root, FOLDER_FILE, 'folder');
     } catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;     // the permission is gone: ask again
       if (!(e instanceof TbError)) throw new TbError('not-complete', `${FOLDER_FILE} cannot be read right now (${e && e.name})`);
       throw e.code === 'version' || e.code === 'not-complete' ? e : new TbError('not-toolbox', e.message);
     }

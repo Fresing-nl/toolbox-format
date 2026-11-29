@@ -47,8 +47,11 @@ Round 3 (from the router's first build on 0.2 and House Planner's review; points
    empty `job.json` alone.
 13. **A read error is never a verdict.** A file another program holds for a moment no longer ends `wrong-type`
    ("not a zip"), `bad-job` (JavaScript read a held `job.json` as broken JSON) or "not the Toolbox folder"
-   (`open()` now throws `not-complete`: try again shortly). *App:* copy the code; treat `not-complete` from `open()`
-   as "try again", not as "wrong folder".
+   (`open()` now throws `not-complete`: try again shortly), and a held `status.json` never lets a final status be
+   written over. `send_reply()` / `sendReply()` now **throw, with nothing written,** when the sender's manifest or a
+   result file cannot be read right now – call them again at the next look (before: `done` without the result).
+   *App:* copy the code; treat `not-complete` from `open()` as "try again", not as "wrong folder"; catch the error of
+   `send_reply()` as you do for a refused final status.
 14. **The folder's marker:** a native tool rewrites `toolbox-folder.json` only when it is **older** than its own
    version. A **newer** one it leaves and tells its user to update the tool – `ensure_folder()` returns `"newer"`
    then. Before, two native tools of different versions turned it back and forth at every start.
@@ -162,6 +165,16 @@ review offered a choice, the simpler rule was taken; that is said below.
 - **R5 – a left job only another copy can do (6.3; House Planner's review, finding 1).** See point 16 above. Without
   this, the copy that cannot do a job held it and renewed its status every 2 minutes, so the copy that can never saw
   it 5 minutes old.
+- **Found by an independent review of round 3, and fixed** (each with a test in both languages that failed before):
+  a `status.json` that could not be read for a moment counted as "no status", so a final status could be written
+  over (both languages) – now a status that is not final is "not written now" (false) and a final one throws, as
+  for a refused write; JavaScript's `takeUp` did not read the status again after `mine`, so a copy that took the job
+  up meanwhile was written over (Python compared under its lock already); a manifest that could not be read for a
+  moment made a tool's own types vanish, so `take()` refused a job `wrong-type` – now "not complete"; the same made
+  `send_reply()` / `sendReply()` end the job `done` without its result for good – now they throw with nothing
+  written and are called again; `open()` called a lost permission (`NotAllowedError`, `SecurityError`) "try again" –
+  it passes those on; a zip entry naming far more packed bytes than its size was read into memory whole – now never
+  read (5.2, step 7: at most size + size ÷ 1024 + 64).
 - **R7 – a browser writing `status.json` while a program holds it (round 2's open point 2).** New test
   `tests/test_real_folder.py`: Chrome with a window gets a **real folder on disk** (dropped on the page, the profile
   holding "Allow on every visit" for it – no click needed), a Python thread holds `status.json` open, and the web

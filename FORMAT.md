@@ -285,7 +285,9 @@ file). Numbers are little-endian; "u16 at 10" is the 2-byte number 10 bytes afte
    id 1, take in this order a u64 for the size (only when it was 0xFFFFFFFF), for the packed size (the same) and for
    the offset (the same, then plus the shift). A number that runs past the list: not a zip.
 6. **Two entries with one name**: the later counts.
-7. **Reading one entry**: not encrypted (flag 1 clear), method 0 (stored) or 8 (deflated); at its offset a local
+7. **Reading one entry**: not encrypted (flag 1 clear), method 0 (stored) or 8 (deflated); a packed size of at
+   most the size + size ÷ 1024 (rounded down) + 64 bytes (more than deflate ever needs, so nothing large is read for
+   a small entry); at its offset a local
    header of 30 bytes starting with `PK\x03\x04`; the data starts 30 + (u16 at 26) + (u16 at 28) bytes after it and
    must end inside the file. Deflated data must end exactly where its packed size says and give no more than the
    size. The data counts only when its length is the size and its CRC-32 is the one of step 3.
@@ -480,7 +482,8 @@ and at least every 2 minutes while the tool holds the job and is free to (6.3).
 | `cancelled` | stopped because the sender asked (7.3), or the user declined (6.3) |
 
 `done`, `failed` and `cancelled` are final: **the status does not change after them.** A tool reads `status.json`
-just before it writes it and does not write when it is final already – so a cancel that came first is not overwritten
+just before it writes it and does not write when it is final already, or cannot be read right now (it might be
+final) – so a cancel that came first is not overwritten
 by `done`, and a copy that takes up a job never writes over another copy's end of it. `code` (1–32 of `a–z`, `0–9`,
 `-`) belongs to `failed` and is one of the codes of 6.3 – a reader MUST take an unknown or missing code as `error`.
 `fraction` belongs to `working` (a reader ignores it with other states), `reply` to `done`. `text` is one line, at
@@ -500,10 +503,11 @@ the first job's id, `title` copied. Then it writes the first job's status `done`
 the reply first, the status second.
 
 No `return`, or the sender has no tool folder: the tool keeps the result itself and its status `text` says where
-("Baked; open Fresing Render to export"). The reply cannot be sent when the sender's manifest cannot be read, has no
+("Baked; open Fresing Render to export"). The reply cannot be sent when the sender's manifest is broken, has no
 action `return`, or that action does not accept a file of the result: then too the status is `done`, without
-`reply`, and its `text` says so ("Done, but the result could not be sent back: …"); the result stays with the tool. A
-reply job never has a `return`.
+`reply`, and its `text` says so ("Done, but the result could not be sent back: …"); the result stays with the tool. A manifest or a result file
+that cannot be read *right now* is none of these: the tool tries again later and writes nothing meanwhile (section 2).
+A reply job never has a `return`.
 
 ### 7.3 Cancelling
 

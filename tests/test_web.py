@@ -963,9 +963,9 @@ def test_w3_a_refused_status_write_is_handled_the_same(page, tmp_path, monkeypat
 
 
 # ---------------------------------------------------------------- round 3 (lead, 21 and 29 Nov 2026): R1–R5
-def _py_take(box, folder):
+def _py_take(box, folder, me=None):
     try:
-        F.take(box, F.read_tool(box, RENDER), folder)
+        F.take(box, me or F.read_tool(box, RENDER), folder)
         return "ok"
     except F.JobProblem as p:
         return p.code
@@ -1032,7 +1032,7 @@ def test_r1_empty_job_status_and_cancel_files_are_read_the_same(page, tmp_path):
     assert js == py == [[JOB1, third], "not-complete", False, "sent", True, "cancelled"], (js, py)
 
 
-HELD = """window._held = (names, from = 1) => {            // getFile() of these names gives a File whose reads fail from
+HELD = """window._held = (names, from = 1, error = 'NotReadableError') => {   // getFile() of these names: reads fail from
   const real = FileSystemFileHandle.prototype.getFile;      // the n-th on, as Chrome's when another program holds it
   FileSystemFileHandle.prototype.getFile = async function () {
     const f = await real.call(this);
@@ -1040,7 +1040,7 @@ HELD = """window._held = (names, from = 1) => {            // getFile() of these
     let n = 0;
     const wrap = (b) => ({ name: f.name, size: b.size, type: b.type, lastModified: f.lastModified,
       slice: (a, z) => wrap(b.slice(a, z)), stream: () => b.stream(),
-      arrayBuffer: () => ++window._reads >= from ? Promise.reject(new DOMException('held by another program', 'NotReadableError')) : b.arrayBuffer() });
+      arrayBuffer: () => ++window._reads >= from ? Promise.reject(new DOMException('held by another program', error)) : b.arrayBuffer() });
     return wrap(f);
   };
   window._reads = 0;
@@ -1165,3 +1165,118 @@ def test_r5_take_up_leaves_a_job_another_copy_must_do_in_both(page, tmp_path):
     out = dump_and_check(page, tmp_path, "js")
     assert (out / "tools" / RENDER / "inbox" / JOB1 / "status.json").read_bytes() == before
     assert (box / "tools" / RENDER / "inbox" / JOB1 / "status.json").read_bytes() == before
+
+
+# ---------------------------------------------------------------- round 3: found by an independent review of the round
+def _hold_in_python(monkeypatch, *names):
+    real = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name in names:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def test_r2_review_a_final_status_that_cannot_be_read_now_is_never_written_over(page, tmp_path, monkeypatch):
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    done = box / "tools" / RENDER / "inbox" / JOB1 / "status.json"
+    before = done.read_bytes()
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    page.evaluate("() => { " + HELD + " }")
+    js = page.evaluate("""async ([me, id]) => { const box = await harness.box(me), out = [];
+      const undo = window._held(['status.json']);
+      try {
+        out.push(await box.writeStatus(id, 'working', { text: 'over a done' }));
+        try { await box.writeStatus(id, 'failed', { code: 'error' }); out.push('written'); } catch (e) { out.push(e.name); }
+      } finally { undo(); }
+      out.push((await box._status(id)).state);
+      return out; }""", [RENDER, JOB1])
+    _hold_in_python(monkeypatch, "status.json")
+    py = [F.write_status(box, RENDER, JOB1, "working", text="over a done")]
+    try:
+        F.write_status(box, RENDER, JOB1, "failed", code="error")
+        py.append("written")
+    except PermissionError:
+        py.append("NotReadableError")
+    monkeypatch.undo()
+    py.append(F.read_status(box, RENDER, JOB1)["state"])
+    assert js == py == [False, "NotReadableError", "done"], (js, py)
+    assert done.read_bytes() == before
+
+
+def test_r5_review_take_up_reads_the_status_again_after_mine(page, tmp_path):
+    """mine() may take a while; another copy that takes the job up meanwhile wins, in both languages"""
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    st = box / "tools" / RENDER / "inbox" / JOB2 / "status.json"
+    (st.parent / "cancel.json").unlink()
+    old = (datetime.now().astimezone() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    st.write_text(json.dumps({"format": "toolbox-status", "version": F.VERSION, "job": JOB2, "state": "waiting", "updated": old}), "utf-8")
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    js = page.evaluate("""async ([me, id]) => { const box = await harness.box(me), other = await harness.box(me);
+      const mine = async () => { await other.writeStatus(id, 'working', { text: 'the other copy' }); return true; };
+      const r = await box.takeUp(id, 'working', { text: 'this copy' }, Date.now(), mine);
+      return [r, (await box._status(id)).text]; }""", [RENDER, JOB2])
+
+    def mine(job):
+        F.write_status(box, RENDER, JOB2, "working", text="the other copy")
+        return True
+
+    py = [F.take_up(box, RENDER, JOB2, "working", text="this copy", mine=mine), F.read_status(box, RENDER, JOB2)["text"]]
+    assert js == py == [False, "the other copy"], (js, py)
+
+
+def test_r2_review_a_manifest_that_cannot_be_read_now_is_no_verdict(page, tmp_path, monkeypatch):
+    """a tool's own types come from the manifests: take() waits instead of refusing a job wrong-type; send_reply() /
+    sendReply() wait instead of ending the job done without its result"""
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    inbox = box / "tools" / RENDER / "inbox"
+    for name in ("status.json", "cancel.json"):
+        (inbox / JOB1 / name).unlink(missing_ok=True)
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    page.evaluate("() => { " + HELD + " }")
+    bake = b64((SAMPLES / "files" / "sample-house.hpbake").read_bytes())
+    js = page.evaluate("""async ([me, id, bake]) => { const box = await harness.box(me), m = (await box.tool(me)).manifest, out = [];
+      const { job } = await box.take(m, id);
+      await box.claim(id, 'working');
+      const undo = window._held(['toolbox.json']);
+      try {
+        out.push((await harness.tried(() => box.take(m, id))).code);
+        try { await box.sendReply(job, [harness.file('bake.hpbake', bake)], 'Baked'); out.push('sent'); } catch (e) { out.push(e instanceof ToolboxFolder.TbError ? e.code : e.name); }
+      } finally { undo(); }
+      out.push((await box._status(id)).state);
+      out.push((await harness.tried(() => box.sendReply(job, [harness.file('bake.hpbake', bake)], 'Baked').then(r => !!r))).ok);
+      return out; }""", [RENDER, JOB1, b64((SAMPLES / "files" / "sample-house.hpbake").read_bytes())])
+    me = F.read_tool(box, RENDER)
+    job, _ = F.take(box, me, inbox / JOB1)
+    F.claim(box, RENDER, JOB1, "working")
+    _hold_in_python(monkeypatch, "toolbox.json")
+    py = [_py_take(box, inbox / JOB1, me)]
+    out = tmp_path / "bake.hpbake"
+    out.write_bytes((SAMPLES / "files" / "sample-house.hpbake").read_bytes())
+    try:
+        F.send_reply(box, me, job, [out], text="Baked")
+        py.append("sent")
+    except OSError:
+        py.append("not-complete")
+    monkeypatch.undo()
+    py.append(F.read_status(box, RENDER, JOB1)["state"])
+    py.append(bool(F.send_reply(box, me, job, [out], text="Baked")))
+    assert js == py == ["not-complete", "not-complete", "working", True], (js, py)
+    assert len(F.pending(box, PLANNER)) == 2                     # the sample's own job and the result, sent once
+
+
+def test_r2_review_open_passes_a_lost_permission_on(page):
+    page.evaluate("t => harness.load(t)", manifests_only())
+    page.evaluate("() => { " + HELD + " }")
+    js = page.evaluate("""async me => { const root = await harness.root(), out = [];
+      for (const name of ['NotAllowedError', 'SecurityError', 'NotReadableError']) {
+        const undo = window._held(['toolbox-folder.json'], 1, name);
+        try { await ToolboxFolder.open(root, me); out.push('ok'); } catch (e) { out.push(e instanceof ToolboxFolder.TbError ? e.code : e.name); } finally { undo(); }
+      }
+      return out; }""", PLANNER)
+    assert js == ["NotAllowedError", "SecurityError", "not-complete"], js

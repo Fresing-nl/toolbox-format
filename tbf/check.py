@@ -62,12 +62,17 @@ def _schema(name: str):
     return jsonschema.Draft202012Validator(json.loads((SCHEMAS / f"{name}.schema.json").read_text("utf-8")))
 
 
-def read_doc(path: Path, schema: str, rep: Report, where: str, strict: bool = True) -> dict | None:
+def read_doc(path: Path, schema: str, rep: Report, where: str, strict: bool = True,
+             read_errors: bool = False) -> dict | None:
     """the JSON file as an object when it is whole and of this version; None (and errors in ``rep``) otherwise.
-    ``strict=False`` is for readers: a key written twice is not refused (the last counts, as in JavaScript)."""
+    ``strict=False`` is for readers: a key written twice is not refused (the last counts, as in JavaScript).
+    ``read_errors=True`` is for the reference code: a file that cannot be read right now raises its OSError instead
+    of counting as broken – a read error is never a verdict (section 2)."""
     try:
         data = path.read_bytes()
     except OSError as e:
+        if read_errors and not isinstance(e, FileNotFoundError):
+            raise
         rep.error(f"{where}: cannot be read ({e.strerror or e})")
         return None
     return parse_doc(data, schema, rep, where, strict)
@@ -162,9 +167,9 @@ def _is_picture(p: Path) -> bool:
 
 
 def check_manifest(path: Path, rep: Report, builtin: list[dict], folder: str | None = None,
-                   where: str | None = None, strict: bool = True) -> dict | None:
+                   where: str | None = None, strict: bool = True, read_errors: bool = False) -> dict | None:
     where = where or path.name
-    doc = read_doc(path, "tool-0", rep, where, strict)
+    doc = read_doc(path, "tool-0", rep, where, strict, read_errors)
     if doc is None:
         return None
     ok = True
