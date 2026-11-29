@@ -74,12 +74,22 @@ def bake(root: Path, me: dict, folder: Path, seconds: float, say) -> str:
         out = Path(tmp) / (Path(name).stem + ".hpbake")
         out.write_bytes(zipped({"bake.json": js({"format": "house-bake", "version": "1.0",
                                                  "note": f"made-up by the stand-in, answer to job {job['job']}"})}))
-        try:
-            reply = F.send_reply(root, me, job, [out], text="Baked 8 moments")
-        except PermissionError as e:              # the reply went out; only the status "done" waits
-            reply = e.reply
-            say(f"status done of {job['job']} cannot be written right now ({e.strerror or e}); trying again")
-            write_final(root, me["id"], job["job"], "done", say, text=e.text, reply=reply)
+        for _ in range(30):
+            try:
+                reply = F.send_reply(root, me, job, [out], text="Baked 8 moments")
+                break
+            except OSError as e:
+                if hasattr(e, "reply"):           # the reply went out; only the status "done" waits
+                    reply = e.reply
+                    say(f"status done of {job['job']} cannot be written right now ({e.strerror or e}); trying again")
+                    write_final(root, me["id"], job["job"], "done", say, text=e.text, reply=reply)
+                    break
+                # nothing written: a manifest or the bake cannot be read right now (section 2) – at the next look
+                say(f"the bake of {job['job']} cannot be sent right now ({e.strerror or e}); trying again")
+                time.sleep(LOOK)
+        else:
+            say(f"the bake of {job['job']} could not be sent; the job will be taken up as left behind")
+            return "working"
     say(f"done {job['job']}; bake sent back as {reply}")
     return "done"
 

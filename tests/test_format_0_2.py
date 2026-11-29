@@ -846,3 +846,26 @@ def test_r2_review_an_entry_with_far_more_packed_bytes_than_its_size_is_never_re
             assert D.zip_read(fh, p.stat().st_size, {"flags": 0, "method": 8, "crc": 0, "csize": csize, "usize": 100,
                                                      "offset": 0}) is None
         assert bool(reads) is read, csize
+
+
+def test_r2_review_the_stand_in_sends_its_bake_once_the_manifest_can_be_read(tmp_path, monkeypatch):
+    """send_reply() now throws, with nothing written, when the sender's manifest is held for a moment: the stand-in
+    tries again at its next look and the result goes out once"""
+    root = tmp_path / "Toolbox"
+    real, refused = Path.read_bytes, [0]
+
+    def read_bytes(self):
+        if self.name == "toolbox.json" and self.parent.name == PLANNER and refused[0] < 3 and \
+                any(p.name == "status.json" and p.exists() for p in (root / "tools").rglob("status.json")):
+            refused[0] += 1
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr("tools.standin.LOOK", 0.1)
+    state, job, me, lines = _run_stand_in(root, 1, lambda path, stop: stop.wait())
+    assert state == "done" and refused[0] == 3, (refused, lines)
+    assert sum("cannot be sent right now" in x for x in lines) >= 1, lines
+    st = F.read_status(root, me, job)
+    assert st["state"] == "done" and st["reply"], st
+    assert len(F.pending(root, PLANNER)) == 1

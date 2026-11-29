@@ -379,12 +379,18 @@ async function bake(id) {
     $('rbar').style.width = (100 * s / total) + '%'; show('watchState', `"Baking" ${job.title || house.name}: moment ${moment} of 8…`);
   }
   const mb = house.file.size > 50 * 1048576 ? 100 : 0;
-  let reply;
-  try { reply = await box.sendReply(job, [madeUp('hpbake', mb, `answer to job ${id}`)], 'Baked 8 moments'); } catch (e) {
-    if (!('reply' in e)) throw e;             // the bake went out; only the status 'done' waits: never send twice
-    reply = e.reply; log(`Status done of ${id} cannot be written right now (${e.name}); trying again.`);
-    await writeFinal(id, 'done', { text: e.text, reply });
+  let reply, sent = false;
+  for (let n = 0; n < 30 && !sent; n++) {
+    try { reply = await box.sendReply(job, [madeUp('hpbake', mb, `answer to job ${id}`)], 'Baked 8 moments'); sent = true; } catch (e) {
+      if (e && typeof e === 'object' && 'reply' in e) {   // the bake went out; only the status 'done' waits: never send twice
+        reply = e.reply; sent = true; log(`Status done of ${id} cannot be written right now (${e.name}); trying again.`);
+        await writeFinal(id, 'done', { text: e.text, reply });
+      } else {                                            // nothing written: a file cannot be read right now (2)
+        log(`The bake of ${id} cannot be sent right now (${e && e.name}: ${e && e.message}); trying again.`); await sleep(2000);
+      }
+    }
   }
+  if (!sent) { log(`The bake of ${id} could not be sent; the job will be taken up as left behind.`); return; }
   show('watchState', reply ? `Sent the bake back to ${job.from}. Watching the inbox.` : 'Baked, but the bake could not be sent back (see the job\'s status).', reply ? 'good' : 'warn');
   log(`Job ${id} done in ${secs(performance.now() - t0)}; bake sent back as job ${reply}.`);
   $('rbar').style.width = '0';

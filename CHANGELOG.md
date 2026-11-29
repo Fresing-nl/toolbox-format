@@ -174,7 +174,8 @@ review offered a choice, the simpler rule was taken; that is said below.
   `send_reply()` / `sendReply()` end the job `done` without its result for good – now they throw with nothing
   written and are called again; `open()` called a lost permission (`NotAllowedError`, `SecurityError`) "try again" –
   it passes those on; a zip entry naming far more packed bytes than its size was read into memory whole – now never
-  read (5.2, step 7: at most size + size ÷ 1024 + 64).
+  read (5.2, step 7: at most size + size ÷ 1024 + 64). The stand-in and the trial page try sending the bake again
+  at their next looks (tested for the stand-in with a held manifest: the result goes out once).
 - **R7 – a browser writing `status.json` while a program holds it (round 2's open point 2).** New test
   `tests/test_real_folder.py`: Chrome with a window gets a **real folder on disk** (dropped on the page, the profile
   holding "Allow on every visit" for it – no click needed), a Python thread holds `status.json` open, and the web
