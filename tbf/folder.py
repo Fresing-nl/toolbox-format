@@ -1,7 +1,9 @@
 """Reference code for a native tool: find the Toolbox folder, send a job, read the inbox, answer (FORMAT.md
 sections 2, 6 and 7). Plain Python, no Blender. A tool may copy this file together with names.py and detect.py.
 
-    root = toolbox_home(); ensure_folder(root); write_manifest(root, MY_MANIFEST)
+    root = toolbox_home()
+    if ensure_folder(root) == "newer": ...                    # a newer version marked it: tell the user to update
+    write_manifest(root, MY_MANIFEST)
     for folder in pending(root, MY_ID):                       # every 2 seconds
         try:
             job, files = take(root, MY_MANIFEST, folder)      # checked: names, sizes, types by content
@@ -9,28 +11,30 @@ sections 2, 6 and 7). Plain Python, no Blender. A tool may copy this file togeth
             refuse(root, MY_ID, folder.name, p)               # failed with its code, or cancelled (6.3)
             continue
         except FileNotFoundError:
-            continue                                          # cannot be read right now: next look
+            continue                                          # empty or cannot be read right now: next look
         if not claim(root, MY_ID, job["job"], "working", fraction=0.0, text="Starting"):
             continue                                          # another copy of this tool took it
         ...                                                   # the action; write_status() as it goes
         send_reply(root, MY_MANIFEST, job, [result_path])     # writes the reply job, then the status "done"
     for folder, status in unfinished(root, MY_ID):            # jobs nobody has updated for 5 minutes (6.3)
-        if take_up(root, MY_ID, folder.name, "working"): ...  # or "failed" to end it
+        if take_up(root, MY_ID, folder.name, "working", mine=can_do): ...   # or "failed" to end it
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import time
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 from .check import FINAL, FOLDER_FILE, JUNCTION, Report, check_manifest, look, parse_doc, read_doc
 from .detect import detect, load_types
-from .names import TAKE_UP_LOCK, VERSION, capitals, is_job_id, is_tool_id, name_problem
+from .names import TAKE_UP_LOCK, VERSION, JsonError, capitals, is_job_id, is_tool_id, load_json, name_problem
 
 DAY = 24 * 3600
 ALIVE_FRESH = 30          # seconds: an alive.json older than this means "not watching"
@@ -102,13 +106,46 @@ def is_link(p: Path) -> bool:
         return False
 
 
-def ensure_folder(root: Path):
-    """make the Toolbox folder, or mark it as one of this version (only a native tool does this, section 2)"""
+def _version(text) -> tuple[int, int] | None:
+    m = re.fullmatch(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})", text) if isinstance(text, str) else None
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def marker_version(data: bytes) -> tuple[int, int] | None:
+    """the version a toolbox-folder.json names, as (major, minor); None when it is not such a file at all"""
+    try:
+        doc = load_json(data, "last")
+    except JsonError:
+        return None
+    return _version(doc.get("version")) if doc.get("format") == "toolbox-folder" else None
+
+
+def ensure_folder(root: Path) -> str:
+    """Make the Toolbox folder, or mark it as one of this version (only a native tool does this, section 2).
+    Returns what it found:
+    "ok"    – the marker of this version;
+    "made"  – none, or a broken one: written now;
+    "moved" – the marker of an older version: written again with this one (until 1.0 the tools of one folder move
+              to a new version together, 3.5);
+    "newer" – the marker of a newer version: left as it is. Tell the user that this tool needs an update to work
+              with the others; never write the marker back to this version (two tools would turn it back and
+              forth at every start).
+    Raises OSError when the marker is there but cannot be read right now (another program holds it): ask again
+    shortly; it is never written over for that."""
     (root / "tools").mkdir(parents=True, exist_ok=True)
-    marker = read_doc(root / FOLDER_FILE, "folder-0", Report(""), FOLDER_FILE, strict=False) \
-        if (root / FOLDER_FILE).is_file() else None
-    if marker is None:                          # missing, broken, or of another version: until 1.0 all tools move on
-        write_json(root / FOLDER_FILE, {"format": "toolbox-folder", "version": VERSION})
+    path = root / FOLDER_FILE
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        data = None
+    found = None if data is None else marker_version(data)
+    mine = _version(VERSION)
+    if found is not None and found > mine:
+        return "newer"
+    if found == mine and parse_doc(data, "folder-0", Report(""), FOLDER_FILE, strict=False) is not None:
+        return "ok"
+    write_json(path, {"format": "toolbox-folder", "version": VERSION})
+    return "moved" if found is not None and found < mine else "made"
 
 
 def write_manifest(root: Path, manifest: dict):
@@ -261,8 +298,9 @@ def is_left(status: dict | None, at: datetime | None = None) -> bool:
 
 def unfinished(root: Path, me: str, at: datetime | None = None) -> list[tuple[Path, dict]]:
     """Jobs left behind: those of my inbox whose status is waiting or working and has not been updated for 5
-    minutes, as (folder, status) – a run that closed or crashed, never a job another running copy holds. Take each
-    up with take_up(): waiting – ask again or start; working – start again, or end it as failed (6.3)."""
+    minutes, as (folder, status) – a run that closed or crashed, never a job another running copy holds. Take up
+    each one this copy can do with take_up(): waiting – ask again or start; working – start again, or end it as
+    failed (6.3). One only another copy can do is left alone, unwritten, however old: it stays in this list."""
     inbox = root / "tools" / me / "inbox"
     out = []
     for d in sorted(inbox.iterdir()) if inbox.is_dir() else []:
@@ -301,8 +339,13 @@ def refuse(root: Path, me: str, job: str, problem: JobProblem) -> bool:
 TAKE_UP_LOCK_STALE = 60       # seconds: a lock this old was left by a copy that crashed
 
 
-def take_up(root: Path, me: str, job: str, state: str, at: datetime | None = None, **more) -> bool:
+def take_up(root: Path, me: str, job: str, state: str, at: datetime | None = None,
+            mine: Callable[[dict], bool] | None = None, **more) -> bool:
     """Take up a job left behind (6.3): only when its status is still waiting or working and still 5 minutes old.
+    ``mine``: for a tool that runs as several copies of which only one can do a given job (a reply for a house only
+    one copy holds). It gets the job's job.json and says whether this copy can do it; when it says no – or job.json
+    cannot be read – nothing is written and False is returned: the job stays for the copy that can, and is cleaned
+    up after 30 days when none ever does (7.4). Leave it out when every copy can do every job.
     Of several copies that try at once only one may win: the copy that creates the lock file .taking-up (an
     exclusive create) reads the status once more, and only when it is still the one it read writes the new status
     over it (whole, as always), then deletes the lock. status.json is never missing meanwhile. A lock older than a
@@ -316,6 +359,13 @@ def take_up(root: Path, me: str, job: str, state: str, at: datetime | None = Non
         return False
     if not is_left(parse_doc(seen, "status-0", Report(""), "", strict=False), at):
         return False
+    if mine is not None:
+        try:
+            asked = parse_doc((folder / "job.json").read_bytes(), "job-0", Report(""), "", strict=False)
+        except OSError:
+            return False
+        if asked is None or not mine(asked):
+            return False
     doc = _status_doc(job, state, **more)
     try:
         os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -357,12 +407,15 @@ def is_stalled(status: dict | None, at: datetime | None = None) -> bool:
 def take(root: Path, manifest: dict, folder: Path) -> tuple[dict, list[tuple[str, str, Path]]]:
     """Check a job of my inbox as section 6.3 says. Returns the job and its files as (name, type, path).
     Raises JobProblem (give it to refuse()): code "cancelled" when the sender cancelled before the job was taken,
-    else the code of a failed status. Raises FileNotFoundError when job.json or a file cannot be read right now
-    (another program holds it): try again at the next look (section 2)."""
+    else the code of a failed status. Raises FileNotFoundError when job.json is empty (a browser makes it empty
+    first and fills it when its writer closes, 6.2), or when it or a file cannot be read right now (another program
+    holds it): try again at the next look (section 2)."""
     try:
         data = (folder / "job.json").read_bytes()
     except OSError as e:
         raise FileNotFoundError(f"job.json cannot be read right now ({e.strerror or e})") from None
+    if not data:                                # 6.3 step 1: not there yet – never refused for it
+        raise FileNotFoundError("job.json is empty: still being written")
     if (folder / "cancel.json").is_file():      # 6.3 step 2: before job.json is even read
         raise JobProblem("cancelled", "Cancelled by the sender before it was taken")
     rep = Report("")
@@ -498,11 +551,27 @@ def clean(root: Path, me: str, at: float | None = None):
         except OSError:
             continue
         if age is not None and (age > 30 * DAY or (final and age > DAY)):
-            shutil.rmtree(d, ignore_errors=True)
+            _delete(d)
 
 
-def remove_job(root: Path, tool: str, job: str):
-    """delete a job folder (a reply I took in; a job I sent whose final status I have read)"""
+def _delete(folder: Path) -> bool:
+    """Delete a job folder, job.json first (7.4): a folder half deleted is then no job, never one whose files are
+    missing. False when something is still there (Windows will not let go of a file another program reads): it goes
+    at the next look."""
+    first = folder / "job.json"
+    try:
+        if first.is_symlink() or first.is_file():   # a folder of that name goes with the rest
+            first.unlink(missing_ok=True)
+    except OSError:
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    return not folder.exists()
+
+
+def remove_job(root: Path, tool: str, job: str) -> bool:
+    """delete a job folder (a reply I took in; a job I sent whose final status I have read); False when it could not
+    all go now – try again at the next look"""
     folder = root / "tools" / tool / "inbox" / job
     if is_tool_id(tool) and is_job_id(job) and not is_link(folder):
-        shutil.rmtree(folder, ignore_errors=True)       # what Windows will not let go now goes at the next look
+        return _delete(folder)
+    return True

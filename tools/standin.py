@@ -93,7 +93,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     root = a.folder or F.toolbox_home()
     me = manifest(a.me)
-    F.ensure_folder(root)
+    if F.ensure_folder(root) == "newer":           # never turned back to this version (section 2)
+        print(f"{root} belongs to a newer version of the toolbox format than {F.VERSION}: update the stand-in.")
+        return 1
     F.write_manifest(root, me)
 
     def say(text):

@@ -38,6 +38,9 @@ python3 check.py samples/Toolbox types.json    # samples valid
 python3 -m pytest -q tests                     # the checker, the folder code, and the JavaScript in Chrome
 ```
 
+On Linux run the last one under `xvfb-run -a` too: `tests/test_real_folder.py` needs Chrome with a window (skipped
+without a screen).
+
 GitHub runs the same at every push (`.github/workflows/check.yml`).
 
 ## Things learned
@@ -101,3 +104,20 @@ GitHub runs the same at every push (`.github/workflows/check.yml`).
   file (`createWritable({mode: 'exclusive'})` makes one in a test). On Windows, `open(path, "xb")` on a folder gives
   `PermissionError`, not `FileExistsError` – found by the first run of the tests on `windows-latest`, which now runs
   them at every push (Python 3.11 and 3.13; Blender 5.2 runs 3.13).
+- From the router's build on 0.2 (ToolBox task 0005, measured on Windows Server 2025): on NTFS, **Node's** writes and
+  deletes are not refused by a program that reads the file (Node opens and renames with POSIX semantics). The refusals
+  of section 2 come from **Python and .NET writers**; code in another language may never see one, and must still
+  handle it.
+- From round 3 of format 0.2 (29 Nov 2026): Chrome's `getFileHandle(name, {create: true})` puts an **empty file** on
+  disk at once; `createWritable()` swaps the content in at `close()` (an existing file stays whole meanwhile). So a
+  new `job.json` is seen empty first – "not there yet", never `bad-job`. A read error that passes through a
+  `DecompressionStream` comes out as a plain `TypeError`, the same as broken data: read the bytes first, then
+  inflate. A read error must never be swallowed into a verdict (`readDoc` turned it into "broken JSON"). Python's
+  `seek()` far past the end is an `OSError` on Linux (from 2**62) – check an offset a file names before seeking.
+- Testing the web code on a **real folder** (not the browser's private file system, which writes a new backing file
+  at every write instead of replacing the old one, so it cannot show Windows' refusals): drop the folder on the page
+  with DevTools' `Input.dispatchDragEvent` (`files: [path]`) and start Chrome **with a window** on a profile whose
+  `Preferences` hold `file_system_access_chooser_data` (the path, writable) and `file_system_access_extended_permission`
+  ("Allow on every visit") for the page's origin – then `queryPermission` says granted, no click. Headless Chrome
+  refuses; neither the DevTools protocol nor a switch or policy grants it. Chrome refuses folders in `AppData`, so on
+  Windows the test folder lies under the home folder. `tests/test_real_folder.py`.

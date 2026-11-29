@@ -623,3 +623,211 @@ def test_claim_on_windows_a_folder_named_status_json_is_not_a_crash(box, monkeyp
 
     monkeypatch.setattr(builtins, "open", windows_open)
     assert F.claim(box, RENDER, JOB1, "working") is False
+
+
+# ---------------------------------------------------------------- round 3 (lead, 21 and 29 Nov 2026): R1–R5
+def test_r1_an_empty_job_json_is_not_there_yet(box):
+    """a browser's getFileHandle(…, {create: true}) makes job.json empty at once and fills it when its writer closes:
+    a receiver that looks then must not refuse the job (ToolBox task 0005, point 2a)"""
+    folder = fresh(box)
+    whole = (folder / "job.json").read_bytes()
+    (folder / "job.json").write_bytes(b"")
+    assert F.pending(box, RENDER) == [folder]                         # listed, and …
+    assert take(box, folder) == "not-complete"                        # … left alone, not bad-job
+    (folder / "cancel.json").write_bytes(b"x")                         # step 1 comes before step 2
+    assert take(box, folder) == "not-complete"
+    (folder / "cancel.json").unlink()
+    assert not (folder / "status.json").exists()
+    rep = check(box)
+    assert not rep.errors and any("job.json: empty" in w for w in rep.warnings), rep.text()
+    (folder / "job.json").write_bytes(whole)                           # the writer closes
+    assert take(box, folder) == "ok"
+    (folder / "job.json").write_bytes(b"{")                            # not empty and not JSON: still bad-job
+    assert take(box, folder) == "bad-job"
+
+
+def test_r1_a_job_json_that_stays_empty_is_cleaned_up_by_its_newest_file(box):
+    folder = fresh(box)
+    (folder / "job.json").write_bytes(b"")
+    month = time.time() - 31 * F.DAY
+    for f in folder.iterdir():
+        os.utime(f, (month, month))
+    F.clean(box, RENDER, at=time.time() - 2 * F.DAY)                  # 29 days after its newest file: stays
+    assert folder.is_dir()
+    F.clean(box, RENDER)
+    assert not folder.exists()
+
+
+def test_r1_an_empty_status_json_is_a_status_being_written_and_an_empty_cancel_json_counts(box):
+    folder = fresh(box)
+    (folder / "status.json").write_bytes(b"")
+    assert F.pending(box, RENDER) == []                               # taken by the copy that is writing it
+    assert F.claim(box, RENDER, JOB1, "working") is False
+    assert F.read_status(box, RENDER, JOB1) is None                   # the sender: not there yet
+    assert JOB1 not in [f.name for f, _ in F.unfinished(box, RENDER, at=datetime.now().astimezone() + timedelta(days=9))]
+    rep = check(box)
+    assert not rep.errors and any("status.json: empty" in w for w in rep.warnings), rep.text()
+    (folder / "status.json").unlink()
+    (folder / "cancel.json").write_bytes(b"")
+    assert F.wants_cancel(box, RENDER, JOB1)
+    assert take(box, folder) == "cancelled"
+    rep = check(box)
+    assert not rep.errors and any("cancel.json: empty" in w for w in rep.warnings), rep.text()
+
+
+def _refuse_reads_from(monkeypatch, n):
+    """every read of the zip steps from the n-th on fails as Windows fails a file another program holds"""
+    from tbf import detect as D
+    real, count = D._read_at, [0]
+
+    def read_at(fh, size, offset, length):
+        count[0] += 1
+        if count[0] >= n:
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(fh, size, offset, length)
+
+    monkeypatch.setattr(D, "_read_at", read_at)
+    return count
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_r2_a_read_error_in_a_zip_is_no_verdict(box, monkeypatch, n):
+    """the end record (1), the list (2), the entry's header (3), its bytes (4): a read that fails at any of them is
+    "cannot be read right now", never "not a zip" and so wrong-type for good (task 0005, point 2b)"""
+    folder = fresh(box)
+    count = _refuse_reads_from(monkeypatch, n)
+    with pytest.raises(OSError):
+        F.detect(folder / "sample-house.hpscene", F.load_types())
+    assert take(box, folder) == "not-complete" and count[0] >= n
+    assert not (folder / "status.json").exists()
+    monkeypatch.undo()
+    assert take(box, folder) == "ok"
+
+
+def test_r2_a_zip_that_points_far_past_its_end_is_not_a_zip_and_no_read_error(tmp_path):
+    """a seek far past the end is an OSError on some systems (Linux: from 2**62): the zip steps check every place
+    the file names before they go there, so an OSError only ever means a read that failed"""
+    import struct
+    from tbf import detect as D
+    for where in (2**40, 2**62, 2**63 - 1, 2**64 - 1):
+        loc = b"PK\x06\x07" + struct.pack("<IQI", 0, where, 1)
+        end = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        p = tmp_path / "far.zip"
+        p.write_bytes(b"PK\x03\x04" + b"\0" * 26 + loc + end)
+        with open(p, "rb") as fh:
+            assert D.zip_index(fh, p.stat().st_size) is None
+        assert F.detect(p, F.load_types())[0] == "zip"
+        ent = {"flags": 0, "method": 0, "crc": 0, "csize": 1, "usize": 1, "offset": where}
+        with open(p, "rb") as fh:
+            assert D.zip_read(fh, p.stat().st_size, ent) is None
+
+
+def _marker(root, version):
+    (root / "toolbox-folder.json").write_text(json.dumps({"format": "toolbox-folder", "version": version}), "utf-8")
+
+
+def test_r3_a_native_tool_rewrites_only_an_older_marker(tmp_path):
+    """two native tools of different versions on one PC must not turn the marker back and forth (task 0005, 2d)"""
+    root = tmp_path / "Toolbox"
+    assert F.ensure_folder(root) == "made" and F.ensure_folder(root) == "ok"
+    for older in ("0.1", "0.0"):
+        _marker(root, older)
+        assert F.ensure_folder(root) == "moved"
+        assert json.loads((root / "toolbox-folder.json").read_text("utf-8"))["version"] == F.VERSION
+    for newer in ("0.3", "0.10", "1.0", "2.1"):
+        _marker(root, newer)
+        before = (root / "toolbox-folder.json").read_bytes()
+        assert F.ensure_folder(root) == "newer"
+        assert (root / "toolbox-folder.json").read_bytes() == before        # left as it is
+    newer_with_more = b'{"format": "toolbox-folder", "version": "0.3", "something": "new"}'
+    (root / "toolbox-folder.json").write_bytes(newer_with_more)
+    assert F.ensure_folder(root) == "newer" and (root / "toolbox-folder.json").read_bytes() == newer_with_more
+    for broken in (b"", b"{", b'{"format": "other", "version": "9.9"}', b'{"format": "toolbox-folder", "version": "x"}',
+                   b'{"format": "toolbox-folder", "version": "0.2", "extra": 1}'):
+        (root / "toolbox-folder.json").write_bytes(broken)
+        assert F.ensure_folder(root) == "made", broken
+        assert check(root).ok
+    (root / "toolbox-folder.json").unlink()
+    (root / "toolbox-folder.json").mkdir()                            # cannot be read: never written over
+    with pytest.raises(OSError):
+        F.ensure_folder(root)
+    assert (root / "toolbox-folder.json").is_dir()
+
+
+def test_r3_the_stand_in_leaves_a_newer_folder_alone(tmp_path):
+    import subprocess
+    root = tmp_path / "Toolbox"
+    root.mkdir()
+    _marker(root, "0.3")
+    r = subprocess.run([sys.executable, str(ROOT / "tools" / "standin.py"), "--folder", str(root), "--once"],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "newer version" in r.stdout, r
+    assert json.loads((root / "toolbox-folder.json").read_text("utf-8"))["version"] == "0.3"
+    assert not (root / "tools" / "nl.fresing.trial.receiver").exists()
+
+
+def test_r4_a_job_folder_is_deleted_job_json_first(box, monkeypatch):
+    seen = []
+    real = shutil.rmtree
+
+    def rmtree(path, *a, **k):
+        seen.append((Path(path).name, (Path(path) / "job.json").exists()))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(F.shutil, "rmtree", rmtree)
+    assert F.remove_job(box, RENDER, JOB1) is True
+    F.clean(box, RENDER, at=time.time() + 40 * F.DAY)
+    assert seen == [(JOB1, False), (JOB2, False)] and list((box / "tools" / RENDER / "inbox").iterdir()) == []
+
+
+def test_r4_a_job_json_that_cannot_be_deleted_now_keeps_the_whole_job(box, monkeypatch):
+    folder = job_folder(box)
+    real = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self.name == "job.json":
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert F.remove_job(box, RENDER, JOB1) is False
+    assert sorted(p.name for p in folder.iterdir()) == ["job.json", "sample-house.hpscene", "status.json"]
+    monkeypatch.undo()
+    assert F.remove_job(box, RENDER, JOB1) is True and not folder.exists()
+
+
+def _left_waiting(box, j, days):
+    folder = job_folder(box, j=j)
+    (folder / "cancel.json").unlink(missing_ok=True)
+    edit(folder / "status.json", lambda d: (d.update(state="waiting", updated=(datetime.now().astimezone()
+         - timedelta(days=days)).isoformat(timespec="seconds"), text="Waiting for the copy that has this house"),
+         d.pop("fraction", None), d.pop("code", None), d.pop("reply", None)))
+    return folder
+
+
+def test_r5_a_left_job_only_another_copy_can_do_is_left_alone(box):
+    """House Planner's review of 0.2, finding 1: two copies share an inbox, and only one has the house a reply is
+    for. The other must not take it up, or it holds it for ever and the right copy never sees it left."""
+    a, b = _left_waiting(box, JOB1, 3), _left_waiting(box, JOB2, 3)
+    before = (a / "status.json").read_bytes()
+    asked = []
+
+    def mine(job):
+        asked.append(job["job"])
+        return job["job"] == JOB2
+
+    assert [f.name for f, _ in F.unfinished(box, RENDER)] == [JOB1, JOB2]
+    assert F.take_up(box, RENDER, JOB1, "working", mine=mine) is False
+    assert (a / "status.json").read_bytes() == before and not (a / F.TAKE_UP_LOCK).exists()   # not written
+    assert F.take_up(box, RENDER, JOB2, "working", text="Baking", mine=mine) is True
+    assert asked == [JOB1, JOB2] and F.read_status(box, RENDER, JOB2)["state"] == "working"
+    assert [f.name for f, _ in F.unfinished(box, RENDER)] == [JOB1]                           # still there, for the other copy
+    (a / "job.json").write_bytes(b"")                                                          # cannot read it: not taken up
+    assert F.take_up(box, RENDER, JOB1, "working", mine=lambda job: True) is False
+    assert F.take_up(box, RENDER, b.name, "working", mine=mine) is False                       # fresh now: nobody takes it up
+
+
+def test_r5_an_old_waiting_status_is_no_fault_for_the_checker(box):
+    _left_waiting(box, JOB2, 3)
+    rep = check(box)
+    assert rep.items == [], rep.text()

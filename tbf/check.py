@@ -224,6 +224,14 @@ def check_manifest(path: Path, rep: Report, builtin: list[dict], folder: str | N
 
 
 # ---------------------------------------------------------------- a job folder
+def _empty(p: Path) -> bool:
+    """a plain file of 0 bytes: a browser makes a file empty first and fills it when its writer closes (6.2)"""
+    try:
+        return p.is_file() and not p.is_symlink() and p.stat().st_size == 0
+    except OSError:
+        return False
+
+
 def check_job(folder: Path, rep: Report, types: list[dict], tool: dict | None = None,
               tools: dict[str, dict | None] | None = None, where: str | None = None):
     """``tool``: the manifest of the tool whose inbox the job is in; ``tools``: every manifest of the Toolbox
@@ -231,6 +239,10 @@ def check_job(folder: Path, rep: Report, types: list[dict], tool: dict | None = 
     where = where or folder.name
     if not (folder / "job.json").is_file():
         rep.warn(f"{where}: no job.json – not ready yet, or left behind")
+        return
+    if _empty(folder / "job.json"):             # a browser's writer makes it empty first (6.2): not there yet
+        rep.warn(f"{where}/job.json: empty – being written right now, or left by a sender that stopped; it is not "
+                 "taken until it is whole, and is cleaned up after 30 days (7.4)")
         return
     job = read_doc(folder / "job.json", "job-0", rep, f"{where}/job.json")
     if job is None:
@@ -253,7 +265,9 @@ def check_job(folder: Path, rep: Report, types: list[dict], tool: dict | None = 
     if "reply_to" in job and "return" in job:
         rep.error(f"{at}: a reply job has no return")
     status = None                               # read first: a job that is over may have lost its files (7.4)
-    if (folder / "status.json").is_file():
+    if _empty(folder / "status.json"):
+        rep.warn(f"{where}/status.json: empty – being written right now (a reader takes it as not there yet)")
+    elif (folder / "status.json").is_file():
         status = read_doc(folder / "status.json", "status-0", rep, f"{where}/status.json")
     over = status is not None and status["state"] in FINAL
     if tools is not None:
@@ -308,8 +322,11 @@ def check_job(folder: Path, rep: Report, types: list[dict], tool: dict | None = 
             rep.warn(f"{where}/{name}: {note}")
         if action is not None and f["type"] not in action["accepts"]:
             rep.error(f"{at}: the action {action['id']} does not accept {f['type']} ({name})")
-    cancel = read_doc(folder / "cancel.json", "cancel-0", rep, f"{where}/cancel.json") \
-        if (folder / "cancel.json").is_file() else None
+    cancel = None
+    if _empty(folder / "cancel.json"):
+        rep.warn(f"{where}/cancel.json: empty – being written right now; it counts as a cancel already (7.3)")
+    elif (folder / "cancel.json").is_file():
+        cancel = read_doc(folder / "cancel.json", "cancel-0", rep, f"{where}/cancel.json")
     for doc_name, doc in (("status.json", status), ("cancel.json", cancel)):
         if doc is None:
             continue

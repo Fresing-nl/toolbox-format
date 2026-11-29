@@ -24,8 +24,8 @@ jobs:
         run: python tools/make_samples.py --check
       - name: The samples and the type list pass the checker
         run: python check.py samples/Toolbox types.json
-      - name: Tests (the checker and the folder code on the samples and on broken copies; the JavaScript in the machine's Chrome)
-        run: python -m pytest -q tests
+      - name: Tests (the checker and the folder code on the samples and on broken copies; the JavaScript in the machine's Chrome, under a virtual screen for the real-folder test)
+        run: xvfb-run -a python -m pytest -q -rs tests
 
   windows-tests:
     name: Tests on Windows (NTFS), Python ${{ matrix.python }}

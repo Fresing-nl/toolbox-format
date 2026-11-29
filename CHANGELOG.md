@@ -6,7 +6,8 @@
 
 1. **Everything says `"version": "0.2"`**, and until 1.0 a 0.2 tool reads no 0.1 file. All tools of one Toolbox
    folder move to 0.2 together: copy the new `tbf/` (Python) or `web/toolbox-folder.js` (web), and the tool writes
-   its manifest at its next start. A native tool marks the folder as 0.2 by itself.
+   its manifest at its next start. A native tool marks the folder as 0.2 by itself – only over an older marker,
+   never over a newer one (point 14).
 2. **Shorter names**: a file name at most 80 characters and 255 bytes, a tool id at most 60, a job id at most 32.
    Check your own ids and the names your tool gives its files (`nl.fresing.render`, `nl.fresing.house-planner` and
    the reference job ids fit).
@@ -21,6 +22,8 @@
 7. **When the user says no** (declines a bake): end the job `cancelled`, not `failed`.
 8. **`write_status()` / `writeStatus()` never write over a final status** and return false then; a `failed` status
    always gets a code (`error` when none is given).
+   **`false` from `write_status()` / `writeStatus()` for `waiting` or `working` means *not written now* – refused,
+   or final already. It does not mean the job has ended; read the status if you need to know.**
 9. **House Planner, please check:** a `scene.json` inside a `.hpscene` now counts as a house scene only when it is
    at most 64 levels deep (3.4 holds for the JSON a rule reads). A real scene is far less deep, but say so if
    `house-scene-format` allows deeper.
@@ -33,7 +36,29 @@
    anyway) and try a final status for 2 seconds before they throw – then write it again at your next look.
    `send_reply()` / `sendReply()` put the reply's id on that error (`.reply`, `.text`): write `done` with it, never
    send the result twice. The stand-in and the trial page show how. Before: the first refusal after 0.25 s threw,
-   and the stand-in stopped in the middle of a bake.
+   and the stand-in stopped in the middle of a bake. (As in point 8: `false` means *not written now*, not "ended".)
+
+Round 3 (from the router's first build on 0.2 and House Planner's review; points 12, 14 and 16 concern every tool):
+
+12. **An empty `job.json` is "not there yet"**, never `bad-job`. A web page's `createWritable()` makes `job.json`
+   empty at once and fills it when it closes; a receiver that looked then refused the job – the main use case of
+   0.2 (House Planner → Fresing Render) broke at random. `take()` now says "not complete" for it (Python:
+   `FileNotFoundError`, as for a file another program holds). *App:* copy the code; a reader of its own leaves an
+   empty `job.json` alone.
+13. **A read error is never a verdict.** A file another program holds for a moment no longer ends `wrong-type`
+   ("not a zip"), `bad-job` (JavaScript read a held `job.json` as broken JSON) or "not the Toolbox folder"
+   (`open()` now throws `not-complete`: try again shortly). *App:* copy the code; treat `not-complete` from `open()`
+   as "try again", not as "wrong folder".
+14. **The folder's marker:** a native tool rewrites `toolbox-folder.json` only when it is **older** than its own
+   version. A **newer** one it leaves and tells its user to update the tool – `ensure_folder()` returns `"newer"`
+   then. Before, two native tools of different versions turned it back and forth at every start.
+15. **A job folder is deleted `job.json` first** (`clean()`, `remove_job()` / `remove()` do it): a half-deleted
+   folder is then no job. *App:* a tool that deletes job folders itself does the same.
+16. **A left job only another copy can do** (House Planner's two copies on different origins): a copy takes up only
+   the left jobs it can do; the rest it leaves alone and does not write, however old. `take_up(…, mine=…)` /
+   `takeUp(id, state, extra, at, mine)`: `mine` gets the job's `job.json` and says yes or no. Such a job may wait for
+   days and is cleaned up after 30 days; the checker calls an old `waiting` no fault. *App:* a tool whose copies
+   cannot all do every job passes `mine`; others change nothing.
 
 ### Each change and what an app has to do
 
@@ -113,6 +138,36 @@ review offered a choice, the simpler rule was taken; that is said below.
   of `take_up()` (moving `status.json` aside) could, in a very narrow timing, let two copies hold one job and on
   Windows leave a file behind; JavaScript's `claim()` failed on a folder named `status.json`; a `cancel.json` without
   a `job.json` was answered. Each has a test in both languages where both judge it.
+- **R1 – an empty `job.json` (6.2, 6.3; round 3, from ToolBox task 0005).** "Not there yet" in `take()` of both
+  languages, before `cancel.json` is looked at; never taken while it stays empty, and cleaned up by its newest file
+  after 30 days. The text no longer says a browser makes `job.json` appear whole: it appears empty first. A web
+  sender does not `move()` (not every browser can in a picked folder). An empty `status.json` is a status being
+  written (the job counts as taken; its sender reads "not there yet"), an empty `cancel.json` counts as there – the
+  code did both already; now tested in both languages. The checker gives a WARNING for an empty `job.json`,
+  `status.json` or `cancel.json`, not an ERROR. *App:* copy the code.
+- **R2 – read errors (2, 5.2, 6.3).** `zip_index` / `zip_read` (Python) and `zipIndex` / `zipRead` (JavaScript) now
+  pass a read error on instead of answering "not a zip"; `take()` turns it into "not complete". Python checks every
+  place a zip names before it seeks there (a seek far past the end is an `OSError` on Linux), so an `OSError` only
+  ever means a failed read. JavaScript reads an entry's packed bytes before it inflates them: a read error inside a
+  `DecompressionStream` comes out as a `TypeError`, the same as broken data (found in Chrome). JavaScript's `readDoc`
+  turned a read error into "broken JSON", so a held `job.json` became `bad-job` and a held marker "not the Toolbox
+  folder"; it now passes the read error on, `take()` says "not complete", `open()` and `tool()` throw `not-complete`.
+  *App:* copy the code.
+- **R3 – the marker of another version (2).** `ensure_folder()` returns `"ok"`, `"made"` (none or broken),
+  `"moved"` (older: written with 0.2) or `"newer"` (left as it is; tell the user). One that cannot be read right now
+  is never written over (`OSError`). The stand-in stops with a message on a newer folder. *App:* a native tool uses
+  the return value; the router (ToolBox 0005) follows this.
+- **R4 – deleting a job folder (7.4).** `job.json` first, then the rest, in both languages; when `job.json` cannot
+  be deleted now, nothing else is (next look). *App:* none with the reference code.
+- **R5 – a left job only another copy can do (6.3; House Planner's review, finding 1).** See point 16 above. Without
+  this, the copy that cannot do a job held it and renewed its status every 2 minutes, so the copy that can never saw
+  it 5 minutes old.
+- **R7 – a browser writing `status.json` while a program holds it (round 2's open point 2).** New test
+  `tests/test_real_folder.py`: Chrome with a window gets a **real folder on disk** (dropped on the page, the profile
+  holding "Allow on every visit" for it – no click needed), a Python thread holds `status.json` open, and the web
+  code writes it. The test says in its output whether Chrome's write was refused, and checks the rule either way.
+  It runs on Linux (under `xvfb-run`, now in the workflow) and on GitHub's Windows machine; the result is in the
+  task report.
 - **Also fixed:** a test of the trial page (`tests/test_web.py`) failed once on GitHub by timing – it read the
   folder while the page was still removing a job, and while the stand-in tab wrote `alive.json`. It now waits for
   the page to finish, stops the stand-in first, and skips a browser's short-lived `.crswap` files.

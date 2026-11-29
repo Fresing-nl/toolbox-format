@@ -9,6 +9,7 @@
      if (!root) root = await tb.pick();                             // needs a click: opens the folder picker
      if (await tb.permission(root, true) !== 'granted') return;     // true = may ask (needs a click too)
      const box = await tb.open(root, 'nl.fresing.house-planner');   // refuses a folder without toolbox-folder.json
+                                                                    // ('not-complete': it cannot be read right now)
      await box.writeManifest(MY_MANIFEST);
      const job = await box.send({ to: 'nl.fresing.render', action: 'bake-house', files: [file], ret: 'import-bake' });
      const st = await box.status('nl.fresing.render', job);         // { state, fraction, text … } or null
@@ -20,7 +21,8 @@
          if (!mine(taken.job)) continue;                            // a job this copy cannot place: leave it alone
          …; await box.remove(box.me, j);
        }
-       for (const { id } of await box.unfinished()) …               // nobody has updated it for 5 minutes: takeUp(id, …)
+       for (const { id } of await box.unfinished())                 // nobody has updated it for 5 minutes
+         if (await box.takeUp(id, 'working', {}, Date.now(), mine)) …;  // only one this copy can do (6.3)
        await box.clean();                                           // 7.4
      });
 
@@ -380,6 +382,10 @@
   const u32 = (b, o) => (inside(b, o, 4), (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0);
   const u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 4294967296;
   const bytesOf = async blob => new Uint8Array(await blob.arrayBuffer());
+  /** a read error, marked so that the zip steps pass it on: a file another program holds is "cannot be read right
+      now" (section 2), never "not a zip" */
+  class ReadError extends Error { constructor(e) { super(`cannot be read right now (${e && e.name})`); this.name = e && e.name || 'ReadError'; } }
+  const readBytes = async blob => { try { return await bytesOf(blob); } catch (e) { throw new ReadError(e); } };
   let CRC = null;
   function crc32(bytes) {
     if (!CRC) { CRC = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[n] = c >>> 0; } }
@@ -388,10 +394,11 @@
     return (c ^ 0xffffffff) >>> 0;
   }
 
-  /** the list of a zip: Map(name → entry), or null when the file is not a zip this code can read */
+  /** the list of a zip: Map(name → entry), or null when the file is not a zip this code can read. A read error is
+      thrown (ReadError): it is no verdict on the file. */
   async function zipIndex(file) {
     try {
-      const size = file.size, tailLen = Math.min(size, 65557), tail = await bytesOf(file.slice(size - tailLen));
+      const size = file.size, tailLen = Math.min(size, 65557), tail = await readBytes(file.slice(size - tailLen));
       let e = -1;                                               // the last end record in the tail, as unzip tools take it
       for (let i = tail.length - 22; i >= 0; i--) if (u32(tail, i) === 0x06054b50) { e = i; break; }
       if (e < 0) return null;
@@ -400,7 +407,7 @@
       if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {
         const l = e - 20;
         if (l < 0 || u32(tail, l) !== 0x07064b50) return null;
-        const r = await bytesOf(file.slice(u64(tail, l + 8), u64(tail, l + 8) + 56));
+        const r = await readBytes(file.slice(u64(tail, l + 8), u64(tail, l + 8) + 56));
         if (r.length < 56 || u32(r, 0) !== 0x06064b50) return null;
         count = u64(r, 32); cdSize = u64(r, 40); cdOff = u64(r, 48);
       } else {
@@ -409,7 +416,7 @@
         cdOff += shift;
       }
       if (cdOff + cdSize > size || cdSize > 64 * 1048576) return null;
-      const cd = await bytesOf(file.slice(cdOff, cdOff + cdSize)), out = new Map();
+      const cd = await readBytes(file.slice(cdOff, cdOff + cdSize)), out = new Map();
       let p = 0;
       for (let n = 0; n < count; n++) {
         if (p + 46 > cd.length || u32(cd, p) !== 0x02014b50) return null;
@@ -432,22 +439,25 @@
         p += 46 + nameLen + extraLen + commentLen;
       }
       return out;
-    } catch (e) { return null; }
+    } catch (e) { if (e instanceof ReadError) throw e; return null; }
   }
 
-  /** the bytes of one entry (stored or deflated, not encrypted, CRC checked), or null */
+  /** the bytes of one entry (stored or deflated, not encrypted, CRC checked), or null; a read error is thrown.
+      The packed bytes are read first: a read error inside a DecompressionStream comes out as a TypeError, the same
+      as broken data, and could not be told apart. */
   async function zipRead(file, ent) {
     try {
       if (ent.flags & 1 || (ent.method !== 0 && ent.method !== 8)) return null;
-      const h = await bytesOf(file.slice(ent.offset, ent.offset + 30));
+      const h = await readBytes(file.slice(ent.offset, ent.offset + 30));
       if (h.length < 30 || u32(h, 0) !== 0x04034b50) return null;
       const start = ent.offset + 30 + u16(h, 26) + u16(h, 28);
-      const packed = file.slice(start, start + ent.csize);
-      if (packed.size !== ent.csize) return null;
+      if (start + ent.csize > file.size) return null;
+      const packed = await readBytes(file.slice(start, start + ent.csize));
+      if (packed.length !== ent.csize) return null;
       let data;
-      if (ent.method === 0) data = await bytesOf(packed);
+      if (ent.method === 0) data = packed;
       else {
-        const reader = packed.stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+        const reader = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
         const parts = []; let total = 0;
         for (;;) {
           const { done, value } = await reader.read();
@@ -460,7 +470,7 @@
         for (const part of parts) { data.set(part, o); o += part.length; }
       }
       return data.length === ent.usize && crc32(data) === ent.crc ? data : null;
-    } catch (e) { return null; }
+    } catch (e) { if (e instanceof ReadError) throw e; return null; }
   }
 
   class Sniff {
@@ -553,13 +563,16 @@
       await sleep(50);
     }
   }
-  /** a JSON file of the format, checked: the object, null when the file is missing; TbError otherwise */
+  /** a JSON file of the format, checked: the object, null when the file is missing; TbError when it is broken. A
+      read error is thrown as it is (not a TbError): the file cannot be read right now, which says nothing about it
+      (section 2). */
   async function readDoc(dir, name, kind) {
     const f = await fileOf(dir, name);
     if (!f) return null;
     if (f.size > MAX_JSON) throw new TbError('json', `${name} is larger than 1 MiB`);
+    const bytes = await bytesOf(f);
     let doc;
-    try { doc = parseJson(await bytesOf(f)); } catch (e) { throw new TbError('json', `${name} ${e.message}`); }
+    try { doc = parseJson(bytes); } catch (e) { throw new TbError('json', `${name} ${e.message}`); }
     const why = kind === 'tool' ? manifestProblem(doc) : docProblem(doc, kind);
     if (why) throw new TbError(why.includes('is version') ? 'version' : 'json', `${name}: ${why}`);
     return doc;
@@ -620,7 +633,11 @@
         tool; TbError 'version' / 'json' when its manifest cannot be used. */
     async tool(id) {
       const t = await this._tool(id);
-      const manifest = t && await readDoc(t, 'toolbox.json', 'tool');
+      let manifest;
+      try { manifest = t && await readDoc(t, 'toolbox.json', 'tool'); } catch (e) {
+        if (e instanceof TbError) throw e;
+        throw new TbError('not-complete', `the manifest of ${id} cannot be read right now (${e && e.name})`);
+      }
       if (!manifest) return null;
       if (manifest.id !== id) throw new TbError('json', `the manifest in ${id} names another tool`);
       let open = false;
@@ -734,8 +751,9 @@
     }
 
     /** Jobs left behind: those of my inbox whose status is waiting or working and has not been updated for 5
-        minutes, as [{ id, status }] – a run that closed or crashed, never a job another open copy holds. Take each
-        up with takeUp(). Look at start and about once a minute (6.3). */
+        minutes, as [{ id, status }] – a run that closed or crashed, never a job another open copy holds. Take up
+        each one this copy can do with takeUp(); one only another copy can do is left alone, unwritten, however old.
+        Look at start and about once a minute (6.3). */
     async unfinished(at = Date.now()) {
       const t = await this._tool(this.me), inbox = t && await sub(t, 'inbox'), out = [];
       if (!inbox) return out;
@@ -764,21 +782,33 @@
     }
 
     /** Take up a job left behind (6.3): only when its status is still waiting or working and still 5 minutes old,
-        read again just before. Call it inside exclusively(). */
-    async takeUp(jobId, state, extra = {}, at = Date.now()) {
+        read again just before. Call it inside exclusively().
+        `mine`: for a tool that runs as several copies of which only one can do a given job (a reply for a house
+        only one copy holds). It gets the job's job.json (it may be async) and says whether this copy can do it;
+        when it says no – or job.json cannot be read – nothing is written and false is returned: the job stays for
+        the copy that can, and is cleaned up after 30 days when none ever does (7.4). */
+    async takeUp(jobId, state, extra = {}, at = Date.now(), mine = null) {
       if (!isLeft(await this._status(jobId), at)) return false;
+      if (mine) {
+        const folder = await this._job(this.me, jobId);
+        let job = null;
+        try { job = folder && await readDoc(folder, 'job.json', 'job'); } catch (e) { job = null; }
+        if (!job || !await mine(job)) return false;
+      }
       return this.writeStatus(jobId, state, extra);
     }
 
     /** Check a job of my inbox as 6.3 says: { job, files: [{ name, type, file }] }. Throws TbError with the
-        status code to write ('bad-job', 'unknown-action', 'wrong-type'), or 'not-complete' when a file is still
-        being written (try again shortly). */
+        status code to write ('bad-job', 'unknown-action', 'wrong-type'), or 'not-complete' when job.json is not
+        there yet or empty (a browser makes it empty first, 6.2), or it or a file cannot be read right now (try again
+        at the next look). */
     async take(manifest, jobId) {
       const folder = await this._job(this.me, jobId);
       if (!folder) throw new TbError('bad-job', 'the job is gone');
       let hasJob, cancel;
       try { hasJob = await fileOf(folder, 'job.json'); cancel = hasJob && await fileOf(folder, 'cancel.json'); } catch (e) { throw new TbError('not-complete', `job.json cannot be read right now (${e.name})`); }
       if (!hasJob) throw new TbError('not-complete', 'no job.json yet');
+      if (hasJob.size === 0) throw new TbError('not-complete', 'job.json is empty: still being written');   // 6.2: a browser's writer makes it empty first
       if (cancel) throw new TbError('cancelled', 'Cancelled by the sender before it was taken');   // 6.3 step 2
       let job;
       try { job = await readDoc(folder, 'job.json', 'job'); } catch (e) {
@@ -869,23 +899,38 @@
       }
     }
 
-    /** Delete a job folder: a reply I took in, or a job I sent whose final status I have read (7.4). false when
-        the system would not let it go right now (another program reads it): try again at the next look. */
+    /** Delete a job folder: a reply I took in, or a job I sent whose final status I have read (7.4) – job.json
+        first, so a folder half deleted is no job, never one whose files are missing. false when the system would
+        not let it go right now (another program reads it): try again at the next look. */
     async remove(tool, jobId) {
       const t = await this._tool(tool), inbox = t && await sub(t, 'inbox');
       if (!inbox || !isJobId(jobId)) return true;
-      try { await inbox.removeEntry(jobId, { recursive: true }); return true; } catch (e) { return missing(e); }
+      try {
+        const folder = await sub(inbox, jobId);
+        if (!folder) return true;
+        try { await folder.getFileHandle('job.json'); await folder.removeEntry('job.json'); } catch (e) { if (!missing(e)) throw e; }   // a folder of that name goes with the rest
+        await inbox.removeEntry(jobId, { recursive: true });
+        return true;
+      } catch (e) { return missing(e); }
     }
   }
 
   /** Open a picked folder as the Toolbox folder for the tool `me`. TbError 'not-toolbox' when it holds no
-      toolbox-folder.json, 'version' when it is of another version. A web tool never makes the folder: a page cannot
+      toolbox-folder.json, 'version' when it is of another version, 'not-complete' when it is there but cannot be
+      read right now (another program holds it, or it is empty: being written) – try again shortly. A web tool never makes the folder: a page cannot
       see where the folder lies (FORMAT.md 2). `create` is for the trial page (true: an empty folder named "Toolbox"
       becomes one) and for tests ('any': an empty folder of any name). */
   async function open(root, me, create = false) {
     if (!isToolId(me)) throw new TbError('json', `${me} is not a tool id`);
     let marker;
-    try { marker = await readDoc(root, FOLDER_FILE, 'folder'); } catch (e) { throw new TbError(e.code === 'version' ? 'version' : 'not-toolbox', e.message); }
+    try {
+      const f = await fileOf(root, FOLDER_FILE);
+      if (f && f.size === 0) throw new TbError('not-complete', `${FOLDER_FILE} is empty: being written`);
+      marker = f && await readDoc(root, FOLDER_FILE, 'folder');
+    } catch (e) {
+      if (!(e instanceof TbError)) throw new TbError('not-complete', `${FOLDER_FILE} cannot be read right now (${e && e.name})`);
+      throw e.code === 'version' || e.code === 'not-complete' ? e : new TbError('not-toolbox', e.message);
+    }
     if (!marker) {
       const empty = (await entries(root)).filter(([n]) => !n.endsWith('.crswap')).length === 0;
       const named = create === 'any' || root.name.toLowerCase() === 'toolbox';

@@ -70,11 +70,16 @@ Toolbox/
 
 `toolbox-folder.json` is `{"format": "toolbox-folder", "version": "0.2"}`. **Only a native tool makes the folder**,
 with this file and `tools/`, when it is installed or first started: a program knows where the user's home folder is.
-A native tool that finds the file of another version writes it again with its own (until 1.0 all tools of one
-folder move to a new version together, 3.5).
+A native tool that finds the file of **an older version** writes it again with its own (until 1.0 all tools of one
+folder move to a new version together, 3.5). One that finds **a newer version** leaves the file as it is and tells
+its user that this tool needs an update to work with the others – it never writes the folder back to its own
+version (two tools of different versions would turn it back and forth at every start). A file that is missing,
+broken or not of this format is written new; one that is there but cannot be read right now is read again shortly,
+never written over for that.
 A web page cannot see where a picked folder lies, so a web tool MUST NOT make `toolbox-folder.json` – a folder named
 `Toolbox` somewhere else (in Documents, on a stick) would be marked by mistake. A web tool that finds no such file
-says that this is not the Toolbox folder, and that a tool like Fresing Render makes it.
+says that this is not the Toolbox folder, and that a tool like Fresing Render makes it; one that finds the file but
+cannot read it right now (another program holds it) tries again, and does not say "not the Toolbox folder".
 
 **Who writes what.** A tool writes only:
 
@@ -89,7 +94,8 @@ ignore entries it does not know (browsers leave short-lived `.crswap` files whil
 **Other programs read and write at the same moment.** Windows refuses to replace or delete a file another program has
 open. So everywhere in this format: a write by rename, or a delete, that fails is tried again at the next look; a
 reader that finds a file missing, empty or half there treats it as "not there yet" and tries again at its next look.
-Neither is an error. A reader may hold a file open for a moment (half a second was measured on Windows), so a refusal is
+Neither is an error. **A read error is never a verdict:** a file that cannot be read right now is not "broken", not
+"not a zip" and not of another type – it is read again at the next look. A reader may hold a file open for a moment (half a second was measured on Windows), so a refusal is
 normal, also for a tool's own `status.json` while its sender reads it. **A refused status write never stops a job:**
 a status that is not final (`waiting`, `working`) that cannot be written now is simply written at the next update; a
 final status (`done`, `failed`, `cancelled`) is tried again until it is written. A result that went out is never sent
@@ -284,7 +290,8 @@ file). Numbers are little-endian; "u16 at 10" is the 2-byte number 10 bytes afte
    must end inside the file. Deflated data must end exactly where its packed size says and give no more than the
    size. The data counts only when its length is the size and its CRC-32 is the one of step 3.
 
-Anything that does not fit is "not a zip" or "no such file" – never an error. `zip_json` reads only an entry of at
+Anything that does not fit is "not a zip" or "no such file" – never an error. A read that fails (another program
+holds the file) is none of these: the file is looked at again later (section 2). `zip_json` reads only an entry of at
 most 1 MiB. `tbf/detect.py` (`zip_index`, `zip_read`) and `web/toolbox-folder.js` (`zipIndex`, `zipRead`) are these
 steps in Python and JavaScript; `tests/test_web.py` gives several hundred damaged zips to both.
 
@@ -354,16 +361,21 @@ So a zip renamed to `.hpscene` is `ext:hpscene` – not a house scene – and an
 3. Write the files, each to its end, under their names in NFC (3.3).
 4. Write `job.json` **last**. A job folder without `job.json` does not exist yet for anyone else.
 
-`job.json` MUST appear whole: write it under another name and rename it, or use a writer that swaps the file in when
-it is closed (a browser's `createWritable()` does). Because it comes last, every file is whole by the time it
-appears: a receiver that then finds a file missing or of another size refuses the job (6.3).
+`job.json` MUST never be seen half written: write it under another name and rename it, or use a writer that swaps
+the content in when it is closed. A browser's `createWritable()` does the latter, but the file itself appears
+**empty** first – `getFileHandle(…, {create: true})` makes it at once – and whole when the writer closes. So an
+empty `job.json` means "not there yet" (6.3, step 1); a non-empty one is always whole. A web sender need not write
+under another name and `move()` it: not every browser can do that in a picked folder, and the receiver's rule covers
+every sender. Because `job.json` comes last, every file is whole by the time it appears: a receiver that then finds
+a file missing or of another size refuses the job (6.3).
 
 ### 6.3 How the receiving tool reads its inbox
 
 While it runs, the tool looks at its inbox about every 2 seconds (not more often than once a second). For each job
 folder **without a `status.json`**:
 
-1. No `job.json`: leave it alone.
+1. No `job.json`, or an empty one (0 bytes, 6.2): leave it alone – it is not there yet. One that stays empty (a
+   sender that stopped) is never taken, and is cleaned up after 30 days like a folder without `job.json` (7.4).
 2. A `cancel.json` is there: the sender cancelled before anyone took the job. Write the status `cancelled` and do
    nothing else.
 3. Read `job.json` (3.4, 3.5). It MUST name this tool in `to`, its own folder's name in `job`, another tool in
@@ -385,8 +397,10 @@ folder **without a `status.json`**:
 6. Otherwise take the job – write `status.json` (`waiting` or `working`), as "Only one copy takes a job" below
    says – and do the action.
 
-What cannot be read right now (another program holds `job.json` or a file open) is looked at again at the next look
-(section 2) – it is not a fault.
+What cannot be read right now (another program holds `job.json` or a file open, also while the tool works out a
+file's type) is looked at again at the next look (section 2) – it is not a fault, and never a `code`. An empty
+`status.json` is a status being written: the job is taken, and a sender reading it sees "not there yet". An empty
+`cancel.json` counts as there.
 
 A tool MAY ask its user before it starts ("House Planner sent a house. Bake it now?") or just start; that is the
 tool's choice and may depend on `options`. While it waits for its user the status is `waiting` and its `text` says
@@ -408,11 +422,16 @@ job ends `cancelled` ("Not baked: declined in Fresing Render"), not `failed`: `f
 
 **Jobs left behind.** A job whose status is `waiting` or `working` and whose `updated` is **more than 5 minutes
 old** is held by nobody any more: a run that closed or crashed left it (6.4 believes a `working` status for the same 5
-minutes). A tool looks for such jobs at its start and about once a minute, and takes each up: `waiting` – it asks its
-user again, or starts; `working` – it starts again, or ends it (`failed`, code `error`, "Fresing Render was closed
-while it worked on this"). A job whose status is younger may be held by another copy that is running, and is left
-alone. So **a copy that holds a job writes its status again at least every 2 minutes** whenever it is free to – also
-while it waits for its user.
+minutes). A tool looks for such jobs at its start and about once a minute, and takes up **each one it can do**:
+`waiting` – it asks its user again, or starts; `working` – it starts again, or ends it (`failed`, code `error`,
+"Fresing Render was closed while it worked on this"). A job whose status is younger may be held by another copy that
+is running, and is left alone. So **a copy that holds a job writes its status again at least every 2 minutes**
+whenever it is free to – also while it waits for its user.
+
+A job a copy **cannot do** – only another copy of the tool can (a reply that carries the bake of a house only that
+copy holds) – it leaves alone and does not write, however old its status is. Otherwise it would hold the job and keep
+its status young, and the copy that can do it would never see it left. Such a job may stay `waiting` for days; it is
+taken up when the right copy runs again, and cleaned up after 30 days when none ever does (7.4). That is no fault.
 
 Taking up is done so that of several copies only one does it, and `status.json` is never missing meanwhile. A
 **native tool** creates the empty file `.taking-up` in the job's folder with an exclusive create; when that fails,
@@ -498,11 +517,13 @@ gets `cancelled` at the receiver's next look (6.3, step 2). A job that is alread
   after its status became final (by the status's `updated`). It MAY delete the job's files (not `job.json` and
   `status.json`) as soon as the status is final – so a job with a final status may have no files; that is no fault.
 - The **sender** MAY delete a job it sent once it has read a final status.
-- **Anyone** MAY delete a job folder 30 days after its `job.json`'s `created`; a folder whose `job.json` is missing
-  or cannot be read, 30 days after its newest file. A folder without any file is left alone (a sender may be about to
+- **Anyone** MAY delete a job folder 30 days after its `job.json`'s `created`; a folder whose `job.json` is missing,
+  empty or cannot be read, 30 days after its newest file. A folder without any file is left alone (a sender may be about to
   write into it). The folder's own date is not used: a page cannot read it.
 
-A delete that fails (another program still reads a file) is tried again at the next look. Cleaning up deletes only
+A job folder is deleted **`job.json` first**, then the rest: a folder half deleted is then no job (6.3, step 1),
+never a job whose files are missing, which a receiver would refuse. A delete that fails (another program still reads
+a file) is tried again at the next look. Cleaning up deletes only
 real folders and files inside an inbox: an entry that is a link, a shortcut or a junction is never followed and never
 deleted through.
 
@@ -586,7 +607,9 @@ python3 check.py --type some-file           which type a file is
 
 ERROR = a reader must refuse it; WARNING = readable, look at it. An entry the format does not know (a folder in
 `tools/` that is not a tool id, a folder in an inbox that is not a job id, a tool folder without `toolbox.json` yet)
-is a WARNING, since a reader ignores it (section 2). A tool's own tests SHOULD run its manifest and the jobs it writes
+is a WARNING, since a reader ignores it (section 2). So is an empty `job.json`, `status.json` or `cancel.json` (being
+written, 6.2). A `waiting` or `working` status is neither, however old (6.3: it may wait for the one copy that can
+do it). A tool's own tests SHOULD run its manifest and the jobs it writes
 through the checker. What happens over time (a tool writes its status every 2 minutes, never writes over a final
 one, a page never makes the folder) cannot be seen in files; the reference code does it.
 
@@ -674,3 +697,14 @@ The first independent review (task 0001) found 29 rule problems (P1–P29), the 
 | P31 | A job the user declines ends `cancelled`; `failed` is for "could not" | 6.3, 7.1 |
 | P32 | Web Locks cover one origin; copies on other origins rely on "only what I can place" | 6.3, 9 |
 | W3 | A refused status write never stops a job: a status that is not final is written at the next update, a final one is tried again until written (lead review, 21 Nov 2026, from Fresing Render's Windows measurements) | 2 |
+
+Round 3 (lead, 21 and 29 Nov 2026), from the router's first build on 0.2 (ToolBox task 0005) and House Planner's
+review of 0.2:
+
+| # | Decided | Where |
+| --- | --- | --- |
+| R1 | An empty `job.json` is "not there yet", never `bad-job`: a browser makes the file empty first and fills it when its writer closes | 6.2, 6.3 |
+| R2 | A read error is never a verdict: not "not a zip", not a type, not "not the Toolbox folder" | 2, 5.2, 6.3 |
+| R3 | A native tool rewrites the folder's marker only when it is older; a newer one it leaves and tells its user | 2 |
+| R4 | A job folder is deleted `job.json` first | 7.4 |
+| R5 | A copy takes up only the left jobs it can do; one only another copy can do it leaves alone and does not write, however old | 6.3 |

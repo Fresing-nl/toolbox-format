@@ -960,3 +960,208 @@ def test_w3_a_refused_status_write_is_handled_the_same(page, tmp_path, monkeypat
     assert js == [True, False, False, 0, "NoModificationAllowedError",
                   ["NoModificationAllowedError", True, "Baked"], "working", True, True, ["done", True], 1], js
     dump_and_check(page, tmp_path, "js")
+
+
+# ---------------------------------------------------------------- round 3 (lead, 21 and 29 Nov 2026): R1–R5
+def _py_take(box, folder):
+    try:
+        F.take(box, F.read_tool(box, RENDER), folder)
+        return "ok"
+    except F.JobProblem as p:
+        return p.code
+    except FileNotFoundError:
+        return "not-complete"
+
+
+def test_r1_a_job_json_being_written_by_chrome_is_not_there_yet(page, tmp_path):
+    """the real thing: while a page's writer for job.json is open, Chrome shows the file empty. Both receivers leave
+    the job alone then, and take it once the writer has closed (ToolBox task 0005, point 2a – bad-job before)"""
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    inbox = box / "tools" / RENDER / "inbox"
+    whole = (inbox / JOB1 / "job.json").read_bytes()
+    (inbox / JOB1 / "status.json").unlink()
+    (inbox / JOB1 / "job.json").unlink()
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    js = page.evaluate("""async ([me, id, whole]) => { const box = await harness.box(me), m = (await box.tool(me)).manifest, out = [];
+      const folder = await box._job(me, id);
+      const w = await (await folder.getFileHandle('job.json', { create: true })).createWritable();
+      await w.write(harness.file('job.json', whole));
+      out.push((await (await folder.getFileHandle('job.json')).getFile()).size);
+      out.push(await box.pending());
+      out.push((await harness.tried(() => box.take(m, id))).code);
+      window._dumped = await harness.dump();
+      await w.close();
+      out.push((await harness.tried(() => box.take(m, id).then(() => 'ok'))).ok);
+      return out; }""", [RENDER, JOB1, b64(whole)])
+    assert js == [0, [JOB1], "not-complete", "ok"], js
+    write_tree(page.evaluate("window._dumped"), box)
+    assert (inbox / JOB1 / "job.json").read_bytes() == b""
+    assert [p.name for p in F.pending(box, RENDER)] == [JOB1] and _py_take(box, inbox / JOB1) == "not-complete"
+    assert not check(box).errors, check(box).text()
+    (inbox / JOB1 / "job.json").write_bytes(whole)
+    assert _py_take(box, inbox / JOB1) == "ok"
+
+
+def test_r1_empty_job_status_and_cancel_files_are_read_the_same(page, tmp_path):
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    inbox = box / "tools" / RENDER / "inbox"
+    for name in ("status.json", "cancel.json"):
+        (inbox / JOB1 / name).unlink(missing_ok=True)
+        (inbox / JOB2 / name).unlink(missing_ok=True)
+    third = "20261118-210000-e3e3e3"
+    shutil.copytree(inbox / JOB1, inbox / third)
+    (inbox / third / "job.json").write_text((inbox / JOB1 / "job.json").read_text("utf-8").replace(JOB1, third), "utf-8")
+    (inbox / JOB1 / "job.json").write_bytes(b"")                       # being written
+    (inbox / JOB1 / "cancel.json").write_bytes(b"")                    # … and a cancel being written: step 1 first
+    (inbox / JOB2 / "status.json").write_bytes(b"")                    # a status being written: taken
+    (inbox / third / "cancel.json").write_bytes(b"")                   # an empty cancel counts
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    js = page.evaluate("""async ([me, j1, j2, j3, to]) => { const box = await harness.box(me), m = (await box.tool(me)).manifest, out = [];
+      out.push(await box.pending());
+      out.push((await harness.tried(() => box.take(m, j1))).code);
+      out.push(await box.claim(j2, 'working'));
+      out.push((await box.status(me, j2)).state);
+      out.push(await box.wantsCancel(j3));
+      out.push((await harness.tried(() => box.take(m, j3))).code);
+      return out; }""", [RENDER, JOB1, JOB2, third, PLANNER])
+    py = [[p.name for p in F.pending(box, RENDER)], _py_take(box, inbox / JOB1), F.claim(box, RENDER, JOB2, "working"),
+          (F.read_status(box, RENDER, JOB2) or {"state": "sent"})["state"], F.wants_cancel(box, RENDER, third),
+          _py_take(box, inbox / third)]
+    assert js == py == [[JOB1, third], "not-complete", False, "sent", True, "cancelled"], (js, py)
+
+
+HELD = """window._held = (names, from = 1) => {            // getFile() of these names gives a File whose reads fail from
+  const real = FileSystemFileHandle.prototype.getFile;      // the n-th on, as Chrome's when another program holds it
+  FileSystemFileHandle.prototype.getFile = async function () {
+    const f = await real.call(this);
+    if (!names.includes(this.name)) return f;
+    let n = 0;
+    const wrap = (b) => ({ name: f.name, size: b.size, type: b.type, lastModified: f.lastModified,
+      slice: (a, z) => wrap(b.slice(a, z)), stream: () => b.stream(),
+      arrayBuffer: () => ++window._reads >= from ? Promise.reject(new DOMException('held by another program', 'NotReadableError')) : b.arrayBuffer() });
+    return wrap(f);
+  };
+  window._reads = 0;
+  return () => { FileSystemFileHandle.prototype.getFile = real; };
+};"""
+
+
+def test_r2_a_read_error_is_never_a_verdict(page, tmp_path, monkeypatch):
+    """the head (1), the zip's end record (2), its list (3), the entry's header (4), its bytes (5): a read that fails
+    at any of them is not-complete in both languages – wrong-type for good before (task 0005, point 2b)"""
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    folder = box / "tools" / RENDER / "inbox" / JOB1
+    (folder / "status.json").unlink()
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    page.evaluate("() => { " + HELD + " }")
+    js = page.evaluate("""async ([me, id]) => { const box = await harness.box(me), m = (await box.tool(me)).manifest, out = [];
+      for (let from = 1; from <= 6; from++) {
+        const undo = window._held(['sample-house.hpscene'], from);
+        try { out.push([(await harness.tried(() => box.take(m, id).then(() => 'ok'))).code || 'ok', window._reads]); } finally { undo(); }
+      }
+      return out; }""", [RENDER, JOB1])
+    assert js == [["not-complete", 1], ["not-complete", 2], ["not-complete", 3], ["not-complete", 4], ["not-complete", 5],
+                  ["ok", 5]], js
+    js = page.evaluate("""async ([me, id]) => { const box = await harness.box(me), m = (await box.tool(me)).manifest;
+      const undo = window._held(['job.json']);                      // job.json itself held: no bad-job either
+      try { return (await harness.tried(() => box.take(m, id))).code; } finally { undo(); } }""", [RENDER, JOB1])
+    assert js == "not-complete", js
+    from tbf import detect as D
+    real, count = D._read_at, [0]
+    for n in (1, 2, 3, 4):                                    # Python reads the head apart from the zip steps
+        count[0] = 0
+
+        def read_at(fh, size, offset, length, n=n):
+            count[0] += 1
+            if count[0] >= n:
+                raise PermissionError(13, "held by another program")
+            return real(fh, size, offset, length)
+
+        monkeypatch.setattr(D, "_read_at", read_at)
+        assert _py_take(box, folder) == "not-complete", n
+    monkeypatch.setattr(D, "_read_at", real)
+    assert _py_take(box, folder) == "ok"
+
+
+def test_r2_a_marker_that_cannot_be_read_now_is_not_not_the_toolbox_folder(page):
+    """task 0005, point 2c: open() said "not the Toolbox folder" for a toolbox-folder.json another program held"""
+    page.evaluate("t => harness.load(t)", manifests_only())
+    page.evaluate("() => { " + HELD + " }")
+    js = page.evaluate("""async me => { const out = [], root = await harness.root();
+      const undo = window._held(['toolbox-folder.json']);
+      try { out.push((await harness.tried(() => ToolboxFolder.open(root, me))).code); } finally { undo(); }
+      out.push((await harness.tried(() => ToolboxFolder.open(root, me).then(() => 'ok'))).ok);
+      await root.removeEntry('toolbox-folder.json');
+      const w = await (await root.getFileHandle('toolbox-folder.json', { create: true })).createWritable();
+      out.push((await harness.tried(() => ToolboxFolder.open(root, me))).code);      // made anew, being written: empty
+      await w.abort();
+      await root.removeEntry('toolbox-folder.json');
+      out.push((await harness.tried(() => ToolboxFolder.open(root, me))).code);
+      return out; }""", PLANNER)
+    assert js == ["not-complete", "ok", "not-complete", "not-toolbox"], js
+
+
+def test_r2_zips_pointing_far_past_their_end_are_read_the_same(page, tmp_path):
+    import struct
+    cases = []
+    for where in (2**40, 2**52, 2**62, 2**63 - 1, 2**64 - 1):
+        loc = b"PK\x06\x07" + struct.pack("<IQI", 0, where, 1)
+        end = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        cases.append((f"far-{where}.hpscene", b"PK\x03\x04" + b"\0" * 26 + loc + end))
+        cd = (b"PK\x01\x02" + b"\0" * 6 + struct.pack("<HH", 0, 0) + b"\0" * 4 + struct.pack("<III", 0, 1, 1)
+              + struct.pack("<HHHHHI", 10, 0, 0, 0, 0, 0) + struct.pack("<I", 0xFFFFFFFF) + b"scene.json")
+        cd = cd[:46 + 10]
+        zend = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, len(cd), 30, 0)
+        cases.append((f"entry-{where}.hpscene", b"PK\x03\x04" + b"\0" * 26 + cd + zend))
+    types = load_types()
+    js = page.evaluate("""async cases => { const out = []; for (const [name, data] of cases) out.push((await ToolboxFolder.detectType(harness.file(name, data))).type); return out; }""",
+                       [[n, b64(d)] for n, d in cases])
+    py = []
+    for i, (name, data) in enumerate(cases):
+        p = tmp_path / f"{i}-{name}"
+        p.write_bytes(data)
+        py.append(detect(p, types)[0])
+    assert js == py, (js, py)
+
+
+def test_r4_both_delete_job_json_first(page, tmp_path):
+    page.evaluate("t => harness.load(t)", tree_of(SAMPLES / "Toolbox"))
+    js = page.evaluate("""async ([me, j1, j2]) => { const box = await harness.box(me), seen = [];
+      const real = FileSystemDirectoryHandle.prototype.removeEntry;
+      FileSystemDirectoryHandle.prototype.removeEntry = function (name, opt) { seen.push(name); return real.call(this, name, opt); };
+      try { await box.remove(me, j1); await box.clean(Date.now() + 40 * 86400000); } finally { FileSystemDirectoryHandle.prototype.removeEntry = real; }
+      return [seen, Object.keys(await harness.dump()).filter(k => k.includes(me + '/inbox/'))]; }""", [RENDER, JOB1, JOB2])
+    assert js == [["job.json", JOB1, "job.json", JOB2], []], js
+
+
+def test_r5_take_up_leaves_a_job_another_copy_must_do_in_both(page, tmp_path):
+    """House Planner's review of 0.2, finding 1: `mine` says which left jobs this copy can do; the others are not
+    written, however old, and stay in unfinished() for the copy that can"""
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    old = (datetime.now().astimezone() - timedelta(days=3)).isoformat(timespec="seconds")
+    for j in (JOB1, JOB2):
+        st = box / "tools" / RENDER / "inbox" / j / "status.json"
+        (st.parent / "cancel.json").unlink(missing_ok=True)
+        st.write_text(json.dumps({"format": "toolbox-status", "version": F.VERSION, "job": j, "state": "waiting",
+                                  "updated": old, "text": "Waiting for the copy that has this house"}), "utf-8")
+    assert check(box).items == [], check(box).text()             # a waiting status of 3 days is no fault
+    before = (box / "tools" / RENDER / "inbox" / JOB1 / "status.json").read_bytes()
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    js = page.evaluate("""async ([me, j1, j2]) => { const box = await harness.box(me), out = [];
+      const mine = async (job) => job.job === j2;
+      out.push((await box.unfinished()).map(x => x.id));
+      out.push(await box.takeUp(j1, 'working', {}, Date.now(), mine));
+      out.push(await box.takeUp(j2, 'working', { text: 'Baking' }, Date.now(), mine));
+      out.push((await box.unfinished()).map(x => x.id));
+      return out; }""", [RENDER, JOB1, JOB2])
+    mine = lambda job: job["job"] == JOB2                         # noqa: E731
+    py = [[f.name for f, _ in F.unfinished(box, RENDER)], F.take_up(box, RENDER, JOB1, "working", mine=mine),
+          F.take_up(box, RENDER, JOB2, "working", text="Baking", mine=mine), [f.name for f, _ in F.unfinished(box, RENDER)]]
+    assert js == py == [[JOB1, JOB2], False, True, [JOB1]], (js, py)
+    out = dump_and_check(page, tmp_path, "js")
+    assert (out / "tools" / RENDER / "inbox" / JOB1 / "status.json").read_bytes() == before
+    assert (box / "tools" / RENDER / "inbox" / JOB1 / "status.json").read_bytes() == before
