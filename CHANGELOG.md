@@ -50,8 +50,10 @@ Round 3 (from the router's first build on 0.2 and House Planner's review; points
    (`open()` now throws `not-complete`: try again shortly), and a held `status.json` never lets a final status be
    written over. `send_reply()` / `sendReply()` now **throw, with nothing written,** when the sender's manifest or a
    result file cannot be read right now – call them again at the next look (before: `done` without the result).
-   *App:* copy the code; treat `not-complete` from `open()` as "try again", not as "wrong folder"; catch the error of
-   `send_reply()` as you do for a refused final status.
+   `send()` throws the same way (Python `OSError`, JavaScript `not-complete`) when any tool's manifest cannot be read
+   right now – the type list needs them all. *App:* copy the code; treat `not-complete` from `open()` and `send()`
+   as "try again", not as "wrong folder" or "cannot be sent"; catch the error of `send_reply()` as you do for a
+   refused final status.
 14. **The folder's marker:** a native tool rewrites `toolbox-folder.json` only when it is **older** than its own
    version. A **newer** one it leaves and tells its user to update the tool – `ensure_folder()` returns `"newer"`
    then. Before, two native tools of different versions turned it back and forth at every start.
@@ -174,7 +176,9 @@ review offered a choice, the simpler rule was taken; that is said below.
   `send_reply()` / `sendReply()` end the job `done` without its result for good – now they throw with nothing
   written and are called again; `open()` called a lost permission (`NotAllowedError`, `SecurityError`) "try again" –
   it passes those on; a zip entry naming far more packed bytes than its size was read into memory whole – now never
-  read (5.2, step 7: at most size + size ÷ 1024 + 64). The stand-in and the trial page try sending the bake again
+  read (5.2, step 7: at most size + size ÷ 1024 + 64); a `status.json` that is a folder: JavaScript's `writeStatus`
+  threw even for `working` – now false for a status that is not final and an error for a final one, as Python. A
+  second look by the same reviewer confirmed the fixes in both languages. The stand-in and the trial page try sending the bake again
   at their next looks (tested for the stand-in with a held manifest: the result goes out once).
 - **R7 – a browser writing `status.json` while a program holds it (round 2's open point 2).** New test
   `tests/test_real_folder.py`: Chrome with a window gets a **real folder on disk** (dropped on the page, the profile

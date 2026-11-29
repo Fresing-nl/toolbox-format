@@ -448,7 +448,7 @@
   async function zipRead(file, ent) {
     try {
       if (ent.flags & 1 || (ent.method !== 0 && ent.method !== 8)) return null;
-      if (ent.csize > ent.usize + Math.floor(ent.usize / 1024) + 64) return null;   // more than deflate ever needs: never read (5.2, step 7)
+      if (ent.csize > ent.usize + Math.floor(ent.usize / 1024) + 64) return null;   // more than a zip tool needs: never read (5.2, step 7)
       const h = await readBytes(file.slice(ent.offset, ent.offset + 30));
       if (h.length < 30 || u32(h, 0) !== 0x04034b50) return null;
       const start = ent.offset + 30 + u16(h, 26) + u16(h, 28);
@@ -859,6 +859,10 @@
       const folder = await this._job(this.me, jobId);
       if (!folder) return false;
       let old = null;
+      if (await sub(folder, 'status.json')) {                  // a folder of that name: cannot be read or written, as in Python
+        if (FINAL.includes(state)) throw new TbError('not-complete', 'status.json is a folder and cannot be written');
+        return false;
+      }
       try { old = await readDoc(folder, 'status.json', 'status'); } catch (e) {
         if (!(e instanceof TbError)) { if (FINAL.includes(state)) throw e; return false; }   // cannot be read now: it may be final (2)
       }

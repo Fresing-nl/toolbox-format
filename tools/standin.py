@@ -103,7 +103,16 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     root = a.folder or F.toolbox_home()
     me = manifest(a.me)
-    if F.ensure_folder(root) == "newer":           # never turned back to this version (section 2)
+    for _ in range(30):                           # a marker another program holds right now: at the next look
+        try:
+            found = F.ensure_folder(root)
+            break
+        except OSError as e:
+            print(f"{root / 'toolbox-folder.json'} cannot be read right now ({e.strerror or e}); trying again", flush=True)
+            time.sleep(LOOK)
+    else:
+        return 1
+    if found == "newer":                          # never turned back to this version (section 2)
         print(f"{root} belongs to a newer version of the toolbox format than {F.VERSION}: update the stand-in.")
         return 1
     F.write_manifest(root, me)

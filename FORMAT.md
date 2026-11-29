@@ -286,8 +286,8 @@ file). Numbers are little-endian; "u16 at 10" is the 2-byte number 10 bytes afte
    the offset (the same, then plus the shift). A number that runs past the list: not a zip.
 6. **Two entries with one name**: the later counts.
 7. **Reading one entry**: not encrypted (flag 1 clear), method 0 (stored) or 8 (deflated); a packed size of at
-   most the size + size ÷ 1024 (rounded down) + 64 bytes (more than deflate ever needs, so nothing large is read for
-   a small entry); at its offset a local
+   most the size + size ÷ 1024 (rounded down) + 64 bytes (more than a zip tool's deflate needs – it stores what it
+   cannot shrink – so nothing large is read for a small entry); at its offset a local
    header of 30 bytes starting with `PK\x03\x04`; the data starts 30 + (u16 at 26) + (u16 at 28) bytes after it and
    must end inside the file. Deflated data must end exactly where its packed size says and give no more than the
    size. The data counts only when its length is the size and its CRC-32 is the one of step 3.

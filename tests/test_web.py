@@ -1280,3 +1280,48 @@ def test_r2_review_open_passes_a_lost_permission_on(page):
       }
       return out; }""", PLANNER)
     assert js == ["NotAllowedError", "SecurityError", "not-complete"], js
+
+
+def test_r2_review_a_folder_named_status_json_is_answered_the_same(page, tmp_path):
+    box = tmp_path / "Toolbox"
+    shutil.copytree(SAMPLES / "Toolbox", box)
+    st = box / "tools" / RENDER / "inbox" / JOB2 / "status.json"
+    st.unlink()
+    st.mkdir()
+    (st / "keep").write_bytes(b"")
+    page.evaluate("t => harness.load(t)", tree_of(box))
+    js = page.evaluate("""async ([me, id]) => { const box = await harness.box(me), out = [await box.writeStatus(id, 'working')];
+      try { await box.writeStatus(id, 'done'); out.push('written'); } catch (e) { out.push('threw'); } return out; }""", [RENDER, JOB2])
+    py = [F.write_status(box, RENDER, JOB2, "working")]
+    try:
+        F.write_status(box, RENDER, JOB2, "done")
+        py.append("written")
+    except OSError:
+        py.append("threw")
+    assert js == py == [False, "threw"], (js, py)
+
+
+def test_r2_review_javascript_never_reads_far_more_packed_bytes_than_an_entry_needs(page):
+    """5.2 step 7 in JavaScript: an entry of 100 bytes that names 4 MB packed is not read (the Python twin is in
+    tests/test_format_0_2.py)"""
+    import io
+    import struct
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("scene.json", b'{"format": "house-scene"}' + b" " * 75)
+    raw, pad = buf.getvalue(), 4 << 20
+    cd_at = raw.rindex(b"PK\x01\x02")
+    data = bytearray(raw[:cd_at] + b"\0" * pad + raw[cd_at:])   # room after the entry, so a huge packed size fits
+    end = data.rindex(b"PK\x05\x06")
+    struct.pack_into("<I", data, end + 16, cd_at + pad)
+    cd = cd_at + pad
+    for csize, expect in ((100, "hpscene"), (100 + 64, None), (100 + 65, None), (4 << 20, None)):
+        struct.pack_into("<I", data, cd + 20, csize)
+        biggest = page.evaluate("""async ([name, data]) => { const f = harness.file(name, data); let most = 0;
+          const wrap = (b) => ({ name: f.name, size: b.size, slice: (a, z) => { const s = b.slice(a, z); most = Math.max(most, s.size); return wrap(s); },
+            arrayBuffer: () => b.arrayBuffer(), stream: () => b.stream() });
+          const r = await ToolboxFolder.detectType(wrap(f)); return [r.type, most]; }""", ["a.hpscene", b64(bytes(data))])
+        if expect:
+            assert biggest[0] == expect, biggest
+        assert biggest[1] <= 65557, (csize, biggest)                  # never more than the end of the file
