@@ -38,6 +38,9 @@ python3 check.py samples/Toolbox types.json    # samples valid
 python3 -m pytest -q tests                     # the checker, the folder code, and the JavaScript in Chrome
 ```
 
+On Linux run the last one under `xvfb-run -a` too: `tests/test_real_folder.py` needs Chrome with a window (skipped
+without a screen).
+
 GitHub runs the same at every push (`.github/workflows/check.yml`).
 
 ## Things learned
@@ -80,4 +83,41 @@ GitHub runs the same at every push (`.github/workflows/check.yml`).
   opened. This is what .NET did; other tools (Python, Blender, Edge) were not tried, so the rule stays "refuse these names".
   A 311-character path was written, read and deleted, with "long paths" switched on (`LongPathsEnabled` = 1); with the
   `\\?\` prefix too. Not tested with long paths switched off. `ſ`/`s`, `µ`/`μ`, `ı`/`I` and `é` as one character or `e`+accent
-  are all different files on NTFS (two files each), so names are compared as written.
+  are all different files on NTFS (two files each). The format still takes each pair as one name, on purpose (0.2, 3.3:
+  stricter than Windows is safe).
+- From format 0.2 (task 0011, 20 Nov 2026): Python's `upper()` and Chrome's `toUpperCase()` differ for about 55
+  characters (Chrome 153 knows Unicode 16, Python 3.13 15.1, Python 3.11 14.0 – yet 3.11 to 3.13 agree with each other
+  on every character). So "the same name" uses `capitals()`: only characters below U+0590 whose capital is below
+  U+0590 too – the same in both for every character. NFC agrees on every character Python knows; it differs only for
+  20 characters of four scripts new in Unicode 16 (above U+105C0). `tests/test_web.py` checks all 1.1 million.
+- Taking a job over from another copy: "delete `status.json`, then create it exclusively" let 6 of 8 copies win
+  (a slow copy deleted a status another had just written). "Move it aside with a rename" passed 1500 rounds of 8
+  copies, yet an independent reviewer forced an order of steps where two copies held the job (the status was missing
+  for a moment) and saw it leave a file behind on Windows. What holds: an exclusive lock file `.taking-up`, the
+  status read once more, then written over – `status.json` is never missing. Force the worst order of steps in a
+  test (monkeypatch), do not trust a stress loop alone.
+- Any text a tool passes on (an error message as a status `text`) can hold a line break or a broken character; 3.4
+  then makes the whole file unreadable. The reference code cleans such text before it writes (`one_line`).
+- From round 2 of format 0.2 (21 Nov 2026): Windows refuses to replace a file another program has open for as long as
+  it holds it (Fresing Render measured up to 0.5 s), so a status write may be refused at any time; a job must never
+  stop for it (W3). In a browser the same refusal is a `NoModificationAllowedError` while another writer holds the
+  file (`createWritable({mode: 'exclusive'})` makes one in a test). On Windows, `open(path, "xb")` on a folder gives
+  `PermissionError`, not `FileExistsError` – found by the first run of the tests on `windows-latest`, which now runs
+  them at every push (Python 3.11 and 3.13; Blender 5.2 runs 3.13).
+- From the router's build on 0.2 (ToolBox task 0005, measured on Windows Server 2025): on NTFS, **Node's** writes and
+  deletes are not refused by a program that reads the file (Node opens and renames with POSIX semantics). The refusals
+  of section 2 come from **Python and .NET writers**; code in another language may never see one, and must still
+  handle it.
+- From round 3 of format 0.2 (29 Nov 2026): Chrome's `getFileHandle(name, {create: true})` puts an **empty file** on
+  disk at once; `createWritable()` swaps the content in at `close()` (an existing file stays whole meanwhile). So a
+  new `job.json` is seen empty first – "not there yet", never `bad-job`. A read error that passes through a
+  `DecompressionStream` comes out as a plain `TypeError`, the same as broken data: read the bytes first, then
+  inflate. A read error must never be swallowed into a verdict (`readDoc` turned it into "broken JSON"). Python's
+  `seek()` far past the end is an `OSError` on Linux (from 2**62) – check an offset a file names before seeking.
+- Testing the web code on a **real folder** (not the browser's private file system, which writes a new backing file
+  at every write instead of replacing the old one, so it cannot show Windows' refusals): drop the folder on the page
+  with DevTools' `Input.dispatchDragEvent` (`files: [path]`) and start Chrome **with a window** on a profile whose
+  `Preferences` hold `file_system_access_chooser_data` (the path, writable) and `file_system_access_extended_permission`
+  ("Allow on every visit") for the page's origin – then `queryPermission` says granted, no click. Headless Chrome
+  refuses; neither the DevTools protocol nor a switch or policy grants it. Chrome refuses folders in `AppData`, so on
+  Windows the test folder lies under the home folder. `tests/test_real_folder.py`.

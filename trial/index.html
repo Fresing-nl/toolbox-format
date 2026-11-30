@@ -295,7 +295,7 @@ function watchInbox() {
         let taken;
         try { taken = await box.take(MANIFESTS[SENDER], id); } catch (e) {
           if (e.code === 'not-complete') continue;
-          if (await box.claim(id, 'failed', { code: e.code, text: e.message })) log(`A job in this page's inbox was refused: ${e.code} ${e.message}`);
+          if (await box.refuse(id, e)) log(`A job in this page's inbox was refused: ${e.code} ${e.message}`);
           continue;
         }
         const { job, files } = taken, answers = job.reply_to && job.reply_to.job, c = current && answers === current.job ? current : null;
@@ -328,14 +328,18 @@ let watching = false;
 $('watch').onclick = async () => {
   watching = true; $('watch').hidden = true; $('stop').hidden = false;
   log('Started watching the inbox.');
-  try { for (const { id, status } of await box.unfinished()) { await box.writeStatus(id, 'failed', { code: 'error', text: 'The stand-in was closed while it worked on this' }); log(`Ended job ${id}, left "${status.state}" by an earlier run.`); } } catch (e) { fail('watchState', e); }
-  let lastAlive = 0, lastTick = performance.now(), worst = 0, other = false;
+  let lastAlive = 0, lastLeft = -1e9, lastTick = performance.now(), worst = 0, other = false;
   while (watching) {
     try {
       const gap = performance.now() - lastTick; lastTick = performance.now();
       if (gap > worst + 500 && gap > 3500) { worst = gap; log(`Chrome slowed this tab down: ${secs(gap)} between two looks at the inbox (tab ${document.hidden ? 'hidden' : 'visible'}).`); }
       if (performance.now() - lastAlive > 8000) { await box.alive('0.1'); lastAlive = performance.now(); }
       const mine = await box.exclusively(async () => {
+        if (performance.now() - lastLeft > 60000) {                   // at the start and once a minute: jobs nobody holds (6.3)
+          for (const { id, status } of await box.unfinished())
+            if (await box.takeUp(id, 'failed', { code: 'error', text: 'The stand-in was closed while it worked on this' })) log(`Ended job ${id}, left "${status.state}" by an earlier run.`);
+          lastLeft = performance.now();
+        }
         const ids = await box.pending();
         if (!ids.length) show('watchState', `Watching the inbox. ${document.hidden ? '' : 'Nothing there right now.'}`, 'good');
         for (const id of ids) await bake(id);
@@ -351,11 +355,17 @@ $('watch').onclick = async () => {
 };
 $('stop').onclick = () => { watching = false; log('Stopped watching.'); };
 addEventListener('pagehide', () => { if (box && watching) box.notAlive().catch(() => {}); });
+/** a final status another program holds open right now (Windows refuses the write) is written again at the next looks */
+async function writeFinal(id, state, extra) {
+  for (let n = 0; n < 30; n++) {
+    try { await box.writeStatus(id, state, extra); return; } catch (e) { log(`Status ${state} of ${id} cannot be written right now (${e.name}); trying again.`); await sleep(2000); }
+  }
+}
 async function bake(id) {
   let taken;
   try { taken = await box.take(MANIFESTS[RECEIVER], id); } catch (e) {
     if (e.code === 'not-complete') return;
-    if (await box.claim(id, 'failed', { code: e.code, text: e.message })) log(`Refused job ${id}: ${e.code} ${e.message}`);
+    if (await box.refuse(id, e)) log(`Refused job ${id}: ${e.code} ${e.message}`);
     return;
   }
   const { job, files } = taken, t0 = performance.now(), total = Number($('bakeTime').value), house = files[0];
@@ -363,13 +373,24 @@ async function bake(id) {
   log(`Took job ${id} from ${job.from}: ${house.name}, ${house.file.size} bytes, checked as ${house.type}.`);
   for (let s = 1; s <= total; s++) {
     await sleep(1000);
-    if (await box.wantsCancel(id)) { await box.writeStatus(id, 'cancelled', { text: 'Stopped because the sender asked' }); show('watchState', 'The sender cancelled the job.', 'warn'); log(`Job ${id} cancelled after ${secs(performance.now() - t0)}.`); $('rbar').style.width = '0'; return; }
+    if (await box.wantsCancel(id)) { await writeFinal(id, 'cancelled', { text: 'Stopped because the sender asked' }); show('watchState', 'The sender cancelled the job.', 'warn'); log(`Job ${id} cancelled after ${secs(performance.now() - t0)}.`); $('rbar').style.width = '0'; return; }
     const moment = Math.min(8, Math.ceil(8 * s / total));
     await box.writeStatus(id, 'working', { fraction: s / total, text: `Baking moment ${moment} of 8` });
     $('rbar').style.width = (100 * s / total) + '%'; show('watchState', `"Baking" ${job.title || house.name}: moment ${moment} of 8…`);
   }
   const mb = house.file.size > 50 * 1048576 ? 100 : 0;
-  const reply = await box.sendReply(job, [madeUp('hpbake', mb, `answer to job ${id}`)], 'Baked 8 moments');
+  let reply, sent = false;
+  for (let n = 0; n < 30 && !sent; n++) {
+    try { reply = await box.sendReply(job, [madeUp('hpbake', mb, `answer to job ${id}`)], 'Baked 8 moments'); sent = true; } catch (e) {
+      if (e && typeof e === 'object' && 'reply' in e) {   // the bake went out; only the status 'done' waits: never send twice
+        reply = e.reply; sent = true; log(`Status done of ${id} cannot be written right now (${e.name}); trying again.`);
+        await writeFinal(id, 'done', { text: e.text, reply });
+      } else {                                            // nothing written: a file cannot be read right now (2)
+        log(`The bake of ${id} cannot be sent right now (${e && e.name}: ${e && e.message}); trying again.`); await sleep(2000);
+      }
+    }
+  }
+  if (!sent) { log(`The bake of ${id} could not be sent; the job will be taken up as left behind.`); return; }
   show('watchState', reply ? `Sent the bake back to ${job.from}. Watching the inbox.` : 'Baked, but the bake could not be sent back (see the job\'s status).', reply ? 'good' : 'warn');
   log(`Job ${id} done in ${secs(performance.now() - t0)}; bake sent back as job ${reply}.`);
   $('rbar').style.width = '0';

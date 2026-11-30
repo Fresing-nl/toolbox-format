@@ -29,6 +29,22 @@ def manifest(tool_id: str) -> dict:
             "handover": ["inbox"]}
 
 
+LOOK = 2              # seconds between two looks at the inbox
+
+
+def write_final(root: Path, me: str, job: str, state: str, say, **more):
+    """A final status Windows refuses now (another program reads status.json) is written again at the next looks
+    (section 2). write_status itself already tried for 2 seconds."""
+    for _ in range(30):
+        try:
+            F.write_status(root, me, job, state, **more)
+            return
+        except PermissionError as e:
+            say(f"status {state} of {job} cannot be written right now ({e.strerror or e}); trying again")
+            time.sleep(LOOK)
+    say(f"status {state} of {job} could not be written; it will be taken up as left behind")
+
+
 def bake(root: Path, me: dict, folder: Path, seconds: float, say) -> str:
     """do one job; returns its final state"""
     try:
@@ -36,9 +52,9 @@ def bake(root: Path, me: dict, folder: Path, seconds: float, say) -> str:
     except FileNotFoundError:
         return "not-complete"
     except F.JobProblem as p:
-        if F.claim(root, me["id"], folder.name, "failed", code=p.code, text=p.text):
-            say(f"refused {folder.name}: {p.code} {p.text}")
-        return "failed"
+        if F.refuse(root, me["id"], folder.name, p):
+            say(f"refused {folder.name}: {p.state} {p.code} {p.text}")
+        return p.state
     if not F.claim(root, me["id"], job["job"], "working", fraction=0.0, text="Starting to bake"):
         return "taken"                              # another copy of this stand-in was first
     name, kind, path = files[0]
@@ -46,9 +62,10 @@ def bake(root: Path, me: dict, folder: Path, seconds: float, say) -> str:
     steps = max(1, round(seconds))
     for s in range(steps + 1):
         if F.wants_cancel(root, me["id"], job["job"]):
-            F.write_status(root, me["id"], job["job"], "cancelled", text="Stopped because the sender asked")
+            write_final(root, me["id"], job["job"], "cancelled", say, text="Stopped because the sender asked")
             say(f"cancelled {job['job']}")
             return "cancelled"
+        # a refused "working" is not written now (False) and written at the next moment: the bake goes on
         F.write_status(root, me["id"], job["job"], "working", fraction=s / steps,
                        text=f"Baking moment {min(8, 1 + 8 * s // steps)} of 8")
         if s < steps:
@@ -57,7 +74,22 @@ def bake(root: Path, me: dict, folder: Path, seconds: float, say) -> str:
         out = Path(tmp) / (Path(name).stem + ".hpbake")
         out.write_bytes(zipped({"bake.json": js({"format": "house-bake", "version": "1.0",
                                                  "note": f"made-up by the stand-in, answer to job {job['job']}"})}))
-        reply = F.send_reply(root, me, job, [out], text="Baked 8 moments")
+        for _ in range(30):
+            try:
+                reply = F.send_reply(root, me, job, [out], text="Baked 8 moments")
+                break
+            except OSError as e:
+                if hasattr(e, "reply"):           # the reply went out; only the status "done" waits
+                    reply = e.reply
+                    say(f"status done of {job['job']} cannot be written right now ({e.strerror or e}); trying again")
+                    write_final(root, me["id"], job["job"], "done", say, text=e.text, reply=reply)
+                    break
+                # nothing written: a manifest or the bake cannot be read right now (section 2) – at the next look
+                say(f"the bake of {job['job']} cannot be sent right now ({e.strerror or e}); trying again")
+                time.sleep(LOOK)
+        else:
+            say(f"the bake of {job['job']} could not be sent; the job will be taken up as left behind")
+            return "working"
     say(f"done {job['job']}; bake sent back as {reply}")
     return "done"
 
@@ -71,27 +103,44 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     root = a.folder or F.toolbox_home()
     me = manifest(a.me)
-    F.ensure_folder(root)
+    for _ in range(30):                           # a marker another program holds right now: at the next look
+        try:
+            found = F.ensure_folder(root)
+            break
+        except OSError as e:
+            print(f"{root / 'toolbox-folder.json'} cannot be read right now ({e.strerror or e}); trying again", flush=True)
+            time.sleep(LOOK)
+    else:
+        return 1
+    if found == "newer":                          # never turned back to this version (section 2)
+        print(f"{root} belongs to a newer version of the toolbox format than {F.VERSION}: update the stand-in.")
+        return 1
     F.write_manifest(root, me)
 
     def say(text):
         print(time.strftime("%H:%M:%S"), text, flush=True)
 
-    for folder, status in F.unfinished(root, a.me):         # left by an earlier run of this stand-in
-        F.write_status(root, a.me, folder.name, "failed", code="error", text="The stand-in was closed while it worked on this")
-        say(f"ended {folder.name}, left {status['state']} by an earlier run")
     say(f"watching {root / 'tools' / a.me / 'inbox'}  (Ctrl+C stops)")
-    last_alive = 0.0
+    last_alive = last_left = 0.0
     try:
         while True:
+            if time.time() - last_left > 60:          # at the start and once a minute: jobs nobody holds (6.3)
+                for folder, status in F.unfinished(root, a.me):
+                    if F.take_up(root, a.me, folder.name, "failed", code="error",
+                                 text="The stand-in was closed while it worked on this"):
+                        say(f"ended {folder.name}, left {status['state']} by an earlier run")
+                last_left = time.time()
             if time.time() - last_alive > 8:
-                F.write_alive(root, a.me, "0.1")
-                last_alive = time.time()
+                try:
+                    F.write_alive(root, a.me, "0.1")
+                    last_alive = time.time()
+                except PermissionError:               # another program reads alive.json: at the next look (2)
+                    pass
             for folder in F.pending(root, a.me):
                 if bake(root, me, folder, a.seconds, say) != "not-complete" and a.once:
                     return 0
             F.clean(root, a.me)
-            time.sleep(2)
+            time.sleep(LOOK)
     except KeyboardInterrupt:
         return 0
     finally:

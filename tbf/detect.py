@@ -5,6 +5,7 @@ Written to be copied: the same steps in JavaScript give the same answer (section
 """
 from __future__ import annotations
 
+import os
 import re
 import struct
 import zlib
@@ -33,6 +34,10 @@ def _set_problem(p: str, i: int) -> tuple[int, str | None]:
         return i, "has an empty [] group"
     items = []                                   # (text, is a class like \d)
     while i < len(p) and p[i] != "]":
+        if p[i] == "[":                          # Python warns that these will mean something else one day (P9)
+            return i, "has a [ inside a set (write \\[)"
+        if p[i] in "-&|~" and p[i + 1:i + 2] == p[i]:
+            return i, f"has {p[i] * 2} inside a set (Python will read it as a set operation one day)"
         if p[i] == "\\":
             nxt = p[i + 1:i + 2]
             if not nxt:
@@ -138,10 +143,22 @@ def rule_problems(rule, where: str, depth: int = 1) -> list[str]:
         if not isinstance(v, dict) or set(v) != want or not all(isinstance(x, str) and x for x in v.values()):
             return [f"{where}/{key}: needs exactly {', '.join(sorted(want))} (texts)"]
         f = v["file"]
+        if not all(32 <= ord(c) < 127 for c in f):
+            return [f"{where}/{key}: the name of a file inside a zip is plain ASCII (5.2)"]
         if f.startswith("/") or "\\" in f or any(part in ("", ".", "..") for part in f.split("/")):
             return [f"{where}/{key}: {f!r} is not a plain path inside a zip"]
         return []
     return [f"{where}: {key!r} is not a rule this version knows"]
+
+
+def _uses_pattern(rule) -> bool:
+    """a valid rule holds a head_matches somewhere (rules are at most 4 deep)"""
+    (key, v), = rule.items()
+    if key in ("all", "any"):
+        return any(_uses_pattern(r) for r in v)
+    if key == "not":
+        return _uses_pattern(v)
+    return key == "head_matches"
 
 
 def type_problems(t, where: str, own: bool) -> list[str]:
@@ -166,7 +183,11 @@ def type_problems(t, where: str, own: bool) -> list[str]:
             and len(set(exts)) == len(exts)):
         out.append(f"{where}/extensions: at least one extension like \".step\" (lower case, with its dot), none twice")
     if "detect" in t:
-        out += rule_problems(t["detect"], f"{where}/detect")
+        problems = rule_problems(t["detect"], f"{where}/detect")
+        out += problems
+        if own and not problems and _uses_pattern(t["detect"]):
+            out.append(f"{where}/detect: a tool's own type may not use head_matches – a careless pattern can take "
+                       "minutes and would stall every tool; only the built-in list may (5.1)")
     if "by_content" in t and not isinstance(t["by_content"], bool):
         out.append(f"{where}/by_content: true or false")
     if t.get("by_content") and "detect" not in t:
@@ -200,12 +221,22 @@ def _u64(b, o):
     return struct.unpack_from("<Q", b, o)[0]
 
 
+def _read_at(fh, size: int, offset: int, n: int) -> bytes:
+    """n bytes from offset, fewer at the end of the file, none past it. The offset comes from the file itself, so it
+    is checked before the seek: a seek far past the end is an OSError on some systems, and an OSError here must only
+    ever mean "cannot be read right now" (section 2), never "not a zip"."""
+    if offset < 0 or offset >= size or n <= 0:
+        return b""
+    fh.seek(offset)
+    return fh.read(min(n, size - offset))
+
+
 def zip_index(fh, size: int) -> dict[str, dict] | None:
-    """the list of a zip: name -> entry, or None when the file is not a zip these steps can read"""
+    """The list of a zip: name -> entry, or None when the file is not a zip these steps can read. An OSError is
+    passed on: a file another program holds is "cannot be read right now", never "not a zip" (section 2)."""
     try:
         tail_len = min(size, ZIP_TAIL)
-        fh.seek(size - tail_len)
-        tail = fh.read(tail_len)
+        tail = _read_at(fh, size, size - tail_len, tail_len)
         e = tail.rfind(b"PK\x05\x06", 0, max(len(tail) - 22, -1) + 4)
         if e < 0:
             return None
@@ -215,8 +246,7 @@ def zip_index(fh, size: int) -> dict[str, dict] | None:
             loc = e - 20
             if loc < 0 or tail[loc:loc + 4] != b"PK\x06\x07":
                 return None
-            fh.seek(_u64(tail, loc + 8))
-            r = fh.read(56)
+            r = _read_at(fh, size, _u64(tail, loc + 8), 56)
             if len(r) < 56 or r[:4] != b"PK\x06\x06":
                 return None
             count, cd_size, cd_off = _u64(r, 32), _u64(r, 40), _u64(r, 48)
@@ -227,8 +257,7 @@ def zip_index(fh, size: int) -> dict[str, dict] | None:
             cd_off += shift
         if cd_off + cd_size > size or cd_size > ZIP_DIR_MAX:
             return None
-        fh.seek(cd_off)
-        cd = fh.read(cd_size)
+        cd = _read_at(fh, size, cd_off, cd_size)
         out, p = {}, 0
         for _ in range(count):
             if p + 46 > len(cd) or cd[p:p + 4] != b"PK\x01\x02":
@@ -257,24 +286,22 @@ def zip_index(fh, size: int) -> dict[str, dict] | None:
             out[name] = ent
             p += 46 + name_len + extra_len + comment_len
         return out
-    except (struct.error, OSError, OverflowError, ValueError):
+    except (struct.error, OverflowError, ValueError):
         return None
 
 
 def zip_read(fh, size: int, ent: dict) -> bytes | None:
-    """the bytes of one entry (stored or deflated, not encrypted, CRC checked), or None"""
+    """the bytes of one entry (stored or deflated, not encrypted, CRC checked), or None; an OSError is passed on"""
     try:
-        if ent["flags"] & 1 or ent["method"] not in (0, 8):
-            return None
-        fh.seek(ent["offset"])
-        h = fh.read(30)
+        if ent["flags"] & 1 or ent["method"] not in (0, 8) or ent["csize"] > ent["usize"] + (ent["usize"] >> 10) + 64:
+            return None                         # more packed bytes than deflate ever needs: never read (5.2, step 7)
+        h = _read_at(fh, size, ent["offset"], 30)
         if len(h) < 30 or h[:4] != b"PK\x03\x04":
             return None
         start = ent["offset"] + 30 + _u16(h, 26) + _u16(h, 28)
         if start + ent["csize"] > size:
             return None
-        fh.seek(start)
-        packed = fh.read(ent["csize"])
+        packed = _read_at(fh, size, start, ent["csize"])
         if len(packed) != ent["csize"]:
             return None
         if ent["method"] == 0:
@@ -285,7 +312,7 @@ def zip_read(fh, size: int, ent: dict) -> bytes | None:
             if len(data) > ent["usize"] or not d.eof or d.unused_data or d.unconsumed_tail:
                 return None
         return data if len(data) == ent["usize"] and zlib.crc32(data) == ent["crc"] else None
-    except (struct.error, OSError, OverflowError, ValueError, zlib.error, MemoryError):
+    except (struct.error, OverflowError, ValueError, zlib.error, MemoryError):
         return None
 
 
@@ -313,23 +340,20 @@ class Sniff:
         return head.startswith(want)
 
     def names(self) -> dict | None:
-        if self._zip is False:
-            try:
-                with open(self.path, "rb") as fh:
-                    self._zip = zip_index(fh, self.path.stat().st_size)
-            except OSError:
-                self._zip = None
+        if self._zip is False:                  # an OSError goes to the caller: cannot be read right now
+            with open(self.path, "rb") as fh:
+                self._zip = zip_index(fh, os.fstat(fh.fileno()).st_size)
         return self._zip
 
     def zip_json(self, name: str):
         entries = self.names()
         if not entries or name not in entries or entries[name]["usize"] > ZIP_JSON_MAX:
             return None
+        with open(self.path, "rb") as fh:       # an OSError goes to the caller
+            data = zip_read(fh, os.fstat(fh.fileno()).st_size, entries[name])
         try:
-            with open(self.path, "rb") as fh:
-                data = zip_read(fh, self.path.stat().st_size, entries[name])
             return None if data is None else load_json(data, "last")    # a key twice: the last, as in JavaScript
-        except (OSError, JsonError):
+        except JsonError:
             return None
 
 
@@ -358,7 +382,8 @@ def matches(rule: dict, f: Sniff) -> bool:
 def detect(path: Path | str, types: list[dict], name: str | None = None) -> tuple[str, str | None]:
     """(type id, note) of a file – section 5.3. ``types``: the built-in list followed by the tools' own types.
     ``name``: the name to take the extension from, when it is not the path's. The note says when the content
-    and the extension do not agree."""
+    and the extension do not agree. Raises OSError when the file cannot be read right now (another program holds
+    it): that is never a type – look again later (section 2)."""
     f = Sniff(path)
     ext = extension(name if name is not None else f.path.name)
     for t in types:                                             # 1. what the content says

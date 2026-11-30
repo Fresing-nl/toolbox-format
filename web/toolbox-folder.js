@@ -1,4 +1,4 @@
-/* toolbox-folder.js — reference code for a web tool that takes part in the toolbox format 0.1 (FORMAT.md).
+/* toolbox-folder.js — reference code for a web tool that takes part in the toolbox format 0.2 (FORMAT.md).
 
    One plain file, no dependencies; a tool may copy it. It needs a browser that can give a page a folder
    (Chrome and Edge on a PC: showDirectoryPicker) – ask ToolboxFolder.supported() first and hide the buttons
@@ -9,15 +9,21 @@
      if (!root) root = await tb.pick();                             // needs a click: opens the folder picker
      if (await tb.permission(root, true) !== 'granted') return;     // true = may ask (needs a click too)
      const box = await tb.open(root, 'nl.fresing.house-planner');   // refuses a folder without toolbox-folder.json
+                                                                    // ('not-complete': it cannot be read right now)
      await box.writeManifest(MY_MANIFEST);
      const job = await box.send({ to: 'nl.fresing.render', action: 'bake-house', files: [file], ret: 'import-bake' });
      const st = await box.status('nl.fresing.render', job);         // { state, fraction, text … } or null
      await box.exclusively(async () => {                            // one window of this site at a time
        for (const j of await box.pending()) {                       // my own inbox: replies and other jobs
-         const { job, files } = await box.take(MY_MANIFEST, j);     // checked: names, sizes, types by content
-         if (!mine(job)) continue;                                  // a job this copy cannot place: leave it alone
-         …; await box.remove(box.me, job.job);
+         let taken;
+         try { taken = await box.take(MY_MANIFEST, j); }            // checked: names, sizes, types by content
+         catch (e) { if (e.code !== 'not-complete') await box.refuse(j, e); continue; }   // failed, or cancelled
+         if (!mine(taken.job)) continue;                            // a job this copy cannot place: leave it alone
+         …; await box.remove(box.me, j);
        }
+       for (const { id } of await box.unfinished())                 // nobody has updated it for 5 minutes
+         if (await box.takeUp(id, 'working', {}, Date.now(), mine)) …;  // only one this copy can do (6.3)
+       await box.clean();                                           // 7.4
      });
 
    A page asks for the permission only from a click (Send, or a "Check" bar) – never at start (FORMAT.md 9).
@@ -27,8 +33,10 @@
 (function (global) {
   'use strict';
 
-  const VERSION = '0.1';
+  const VERSION = '0.2';
   const HEAD = 65536, ZIP_JSON_MAX = 1 << 20, MAX_JSON = 1 << 20, MAX_DEPTH = 4, MAX_PATTERN = 200;
+  const MAX_JSON_DEPTH = 64, MAX_TOOL_ID = 60, MAX_NAME = 80, MAX_NAME_BYTES = 255;
+  const DAY = 24 * 3600 * 1000;
   const FOLDER_FILE = 'toolbox-folder.json';
   const FINAL = ['done', 'failed', 'cancelled'];
   const ALIVE_FRESH = 30;      // seconds
@@ -56,34 +64,53 @@
   /* TYPES-END */
 
   /** an error with a short code: 'unsupported', 'not-toolbox', 'version', 'json', 'no-tool', 'no-action',
-      'wrong-type', 'bad-name', 'bad-job', 'unknown-action', 'not-complete', 'permission' */
+      'wrong-type', 'bad-name', 'bad-job', 'unknown-action', 'not-complete', 'cancelled', 'permission' */
   class TbError extends Error {
     constructor(code, text) { super(text); this.name = 'TbError'; this.code = code; }
   }
 
   // ───────────────────────── names, times, ids (FORMAT.md section 3)
   const TOOL_ID = /^[a-z0-9]+(-[a-z0-9]+)*(\.[a-z0-9]+(-[a-z0-9]+)*)+$/;
-  const JOB_ID = /^[a-z0-9][a-z0-9-]{7,63}$/;
+  const JOB_ID = /^[a-z0-9][a-z0-9-]{7,31}$/;
   const SHORT = /^[a-z0-9][a-z0-9-]{0,31}$/;
   const EXT = /^\.[a-z0-9]{1,16}$/;
   const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
   const JOB_FILES = ['job.json', 'status.json', 'cancel.json'];
-  const WINDOWS = new Set(['con', 'prn', 'aux', 'nul', ...[1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap(i => ['com' + i, 'lpt' + i])]);
+  // names Windows keeps for devices, as the part of a name before its first dot (3.3): a rule of the format
+  const DEVICES = new Set(['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$', 'CLOCK$', ...['COM', 'LPT'].flatMap(d => [...'0123456789\u00b9\u00b2\u00b3'].map(n => d + n))]);
+  const CAPITALS_BELOW = 0x590;    // Latin, Greek, Cyrillic, Armenian: the scripts whose capitals every version agrees on
 
-  const isToolId = s => typeof s === 'string' && s.length <= 80 && TOOL_ID.test(s);
+  const isToolId = s => typeof s === 'string' && s.length <= MAX_TOOL_ID && TOOL_ID.test(s);
   const isJobId = s => typeof s === 'string' && JOB_ID.test(s);
   const hasControl = s => { for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 32 || c === 127) return true; } return false; };
+  const lone = s => typeof s.isWellFormed === 'function' ? !s.isWellFormed() : /[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/.test(s);
+
+  /** the text two file names are compared by (3.3): every character below U+0590 whose capital is below U+0590 too
+      becomes that capital; every other character stays as written. Plain toUpperCase() is not used: the browser and
+      Python know different Unicode versions and differ from U+0590 on (and for a few letters below it, like ƛ). */
+  function capitals(s) {
+    let out = '';
+    for (const c of s) {
+      const u = c.codePointAt(0) < CAPITALS_BELOW ? c.toUpperCase() : c;
+      out += [...u].every(x => x.codePointAt(0) < CAPITALS_BELOW) ? u : c;
+    }
+    return out;
+  }
+  const OWN_FILES = new Set(JOB_FILES.map(capitals));
 
   /** why `name` is not a file name every system takes (3.3); null when it is */
   function nameProblem(name) {
     if (typeof name !== 'string' || !name) return 'is empty';
-    if ([...name].length > 120) return 'is longer than 120 characters';
+    if ([...name].length > MAX_NAME) return `is longer than ${MAX_NAME} characters`;
+    if (lone(name)) return 'is not UTF-8 text (an unpaired \\ud800–\\udfff)';
+    if (new TextEncoder().encode(name).length > MAX_NAME_BYTES) return `is longer than ${MAX_NAME_BYTES} bytes in UTF-8`;
     if (hasControl(name)) return 'holds a control character';
     const bad = [...'"*/:<>?\\|'].find(c => name.includes(c));
     if (bad) return `holds '${bad}'`;
     if (' .'.includes(name[0]) || ' .'.includes(name[name.length - 1])) return 'starts or ends with a space or a dot';
-    if (WINDOWS.has(name.split('.')[0].toLowerCase())) return 'is a name Windows keeps for itself';
-    if (JOB_FILES.includes(name.toLowerCase())) return "is one of the format's own files";
+    if (name.normalize('NFC') !== name) return 'is not in Unicode NFC form (an é must be one character, not e and an accent)';
+    if (DEVICES.has(capitals(name.split('.')[0].replace(/ +$/, '')))) return 'is a name Windows keeps for a device';
+    if (OWN_FILES.has(capitals(name))) return "is one of the format's own files";
     return null;
   }
 
@@ -113,17 +140,36 @@
   }
 
   // ───────────────────────── strict JSON (3.4)
-  const lone = s => typeof s.isWellFormed === 'function' ? !s.isWellFormed() : /[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/.test(s);
   function textProblem(s) {
     if (hasControl(s)) return 'holds a control character (line break, tab …)';
     if (lone(s)) return 'is not UTF-8 text (an unpaired \\ud800–\\udfff escape)';
     return null;
   }
-  /** [where, why] of the first key or text that breaks 3.4, or null */
-  function textAt(x, where) {
-    if (typeof x === 'string') { const why = textProblem(x); return why ? [where, why] : null; }
-    if (Array.isArray(x)) { for (let i = 0; i < x.length; i++) { const h = textAt(x[i], `${where}/${i}`); if (h) return h; } return null; }
-    if (x && typeof x === 'object') for (const k of Object.keys(x)) { const why = textProblem(k); if (why) return [`${where}/${k}`, why]; const h = textAt(x[k], `${where}/${k}`); if (h) return h; }
+  /** text a status may hold (7.1, 3.4): a control character becomes a space, an unpaired U+D800–U+DFFF becomes
+      U+FFFD, and it is cut to 200 characters – so an error message cannot make the status unreadable */
+  function oneLine(text) {
+    let out = '';
+    for (const c of String(text)) { const n = c.codePointAt(0); out += n < 32 || n === 127 ? ' ' : n >= 0xd800 && n <= 0xdfff ? '\ufffd' : c; }
+    return [...out].slice(0, 200).join('');
+  }
+  /** text for a message: control characters and unpaired surrogates written as \uXXXX */
+  const printable = s => { let out = ''; for (const c of s) { const n = c.codePointAt(0); out += n < 32 || n === 127 || (n >= 0xd800 && n <= 0xdfff) ? '\\u' + n.toString(16).padStart(4, '0') : c; } return out; };
+
+  /** [where, why] of the first key or text that breaks 3.4, or of the first object or array nested deeper than 64
+      levels (the file's own object is level 1), or null – walking without recursion */
+  function textAt(doc) {
+    const todo = [['', doc, 1]];
+    while (todo.length) {
+      const [where, x, depth] = todo.pop();
+      if (x && typeof x === 'object' && depth > MAX_JSON_DEPTH) return [where, `is nested deeper than ${MAX_JSON_DEPTH} levels`];
+      if (typeof x === 'string') { const why = textProblem(x); if (why) return [where, why]; }
+      else if (Array.isArray(x)) { for (let i = x.length - 1; i >= 0; i--) todo.push([`${where}/${i}`, x[i], depth + 1]); }
+      else if (x && typeof x === 'object') {
+        const keys = Object.keys(x);
+        for (const k of keys) { const why = textProblem(k); if (why) return [`${where}/${k}`, why]; }
+        for (let i = keys.length - 1; i >= 0; i--) todo.push([`${where}/${keys[i]}`, x[keys[i]], depth + 1]);
+      }
+    }
     return null;
   }
 
@@ -136,9 +182,8 @@
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch (e) { throw new TbError('json', 'is not UTF-8'); }
     try { doc = JSON.parse(text); } catch (e) { throw new TbError('json', 'is not JSON'); }
     if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new TbError('json', 'is not a JSON object');
-    let hit;
-    try { hit = textAt(doc, ''); } catch (e) { throw new TbError('json', 'is nested too deep'); }
-    if (hit) throw new TbError('json', `${hit[1]} at ${hit[0] || '/'}`);
+    const hit = textAt(doc);
+    if (hit) throw new TbError('json', `${hit[1]} at ${printable(hit[0]) || '/'}`);
     return doc;
   }
 
@@ -148,12 +193,12 @@
 
   // ───────────────────────── what a file of the format must look like (the schemas, by hand)
   const str = (min, max) => v => typeof v === 'string' && [...v].length >= min && [...v].length <= max;
-  const typeRef = v => typeof v === 'string' && v.length <= 80 && (/^ext:[a-z0-9]{0,16}$/.test(v) || SHORT.test(v) || TOOL_ID.test(v));
+  const typeRef = v => typeof v === 'string' && v.length <= MAX_TOOL_ID && (/^ext:[a-z0-9]{0,16}$/.test(v) || SHORT.test(v) || TOOL_ID.test(v));
   const typeList = min => v => Array.isArray(v) && v.length >= min && v.length <= 100 && v.every(typeRef) && new Set(v).size === v.length;
   const obj = (required, optional) => v => !!v && typeof v === 'object' && !Array.isArray(v) && shape(v, required, optional) === null;
   const list = (item, min, max) => v => Array.isArray(v) && v.length >= min && v.length <= max && v.every(item);
   const time = v => timeProblem(v) === null;
-  const fileItem = obj({ name: str(1, 120), type: typeRef, size: v => Number.isSafeInteger(v) && v >= 0 }, {});
+  const fileItem = obj({ name: str(1, MAX_NAME), type: typeRef, size: v => Number.isSafeInteger(v) && v >= 0 }, {});   // size ≤ 2^53 − 1
   const https = v => str(1, 300)(v) && v.startsWith('https://');
 
   function shape(doc, required, optional) {
@@ -179,7 +224,7 @@
       id: isToolId, name: str(1, 60), kind: v => v === 'native' || v === 'web',
       actions: list(obj({ id: v => typeof v === 'string' && SHORT.test(v), label: str(1, 60), accepts: typeList(1) }, { returns: typeList(0) }), 0, 50),
     }, {
-      app_version: str(1, 40), description: str(0, 300), homepage: https, url: https, icon: str(1, 120),
+      app_version: str(1, 40), description: str(0, 300), homepage: https, url: https, icon: str(1, MAX_NAME),
       start: obj({ program: str(1, 400) }, { args: list(str(0, 400), 0, 40) }),
       types: list(v => !!v && typeof v === 'object' && !Array.isArray(v), 0, 50), sends: typeList(0),
       handover: v => Array.isArray(v) && v.every(x => x === 'inbox') && new Set(v).size === v.length,
@@ -229,6 +274,8 @@
     if (p[i] === ']') return [i, 'has an empty [] group'];
     const items = [];                // [text, is a class like \d]
     while (i < p.length && p[i] !== ']') {
+      if (p[i] === '[') return [i, 'has a [ inside a set (write \\[)'];          // Python warns these will change meaning
+      if ('-&|~'.includes(p[i]) && p[i + 1] === p[i]) return [i, `has ${p[i] + p[i]} inside a set`];
       if (p[i] === '\\') {
         const nxt = p[i + 1];
         if (nxt === undefined) return [i, 'ends with a backslash'];
@@ -297,10 +344,19 @@
     if (key === 'zip_has' || key === 'zip_json') {
       const want = key === 'zip_has' ? ['file'] : ['equals', 'field', 'file'];
       if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).sort().join() !== want.join() || !Object.values(v).every(x => typeof x === 'string' && x)) return `${key}: needs exactly ${want.join(', ')}`;
+      if (!/^[\x20-\x7e]+$/.test(v.file)) return `${key}: the name of a file inside a zip is plain ASCII`;
       if (v.file.startsWith('/') || v.file.includes('\\') || v.file.split('/').some(part => ['', '.', '..'].includes(part))) return `${key}: not a plain path inside a zip`;
       return null;
     }
     return `'${key}' is not a rule this version knows`;
+  }
+
+  /** a valid rule holds a head_matches somewhere */
+  function usesPattern(rule) {
+    const key = Object.keys(rule)[0], v = rule[key];
+    if (key === 'all' || key === 'any') return v.some(usesPattern);
+    if (key === 'not') return usesPattern(v);
+    return key === 'head_matches';
   }
 
   function typeProblem(t, own) {
@@ -310,7 +366,10 @@
     if (own ? !isToolId(t.id) : !(typeof t.id === 'string' && SHORT.test(t.id))) return own ? "a tool's own type is named like a tool, with dots" : 'bad type id';
     if (!str(1, 60)(t.name)) return 'a name of 1 to 60 characters';
     if (!Array.isArray(t.extensions) || !t.extensions.length || !t.extensions.every(e => typeof e === 'string' && EXT.test(e)) || new Set(t.extensions).size !== t.extensions.length) return 'extensions: at least one like ".step"';
-    if ('detect' in t) { const p = ruleProblem(t.detect); if (p) return p; }
+    if ('detect' in t) {
+      const p = ruleProblem(t.detect); if (p) return p;
+      if (own && usesPattern(t.detect)) return "a tool's own type may not use head_matches (only the built-in list may)";
+    }
     if ('by_content' in t && typeof t.by_content !== 'boolean') return 'by_content: true or false';
     if (t.by_content && !('detect' in t)) return 'by_content needs a detect rule';
     return null;
@@ -323,6 +382,10 @@
   const u32 = (b, o) => (inside(b, o, 4), (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0);
   const u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 4294967296;
   const bytesOf = async blob => new Uint8Array(await blob.arrayBuffer());
+  /** a read error, marked so that the zip steps pass it on: a file another program holds is "cannot be read right
+      now" (section 2), never "not a zip" */
+  class ReadError extends Error { constructor(e) { super(`cannot be read right now (${e && e.name})`); this.name = e && e.name || 'ReadError'; } }
+  const readBytes = async blob => { try { return await bytesOf(blob); } catch (e) { throw new ReadError(e); } };
   let CRC = null;
   function crc32(bytes) {
     if (!CRC) { CRC = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC[n] = c >>> 0; } }
@@ -331,10 +394,11 @@
     return (c ^ 0xffffffff) >>> 0;
   }
 
-  /** the list of a zip: Map(name → entry), or null when the file is not a zip this code can read */
+  /** the list of a zip: Map(name → entry), or null when the file is not a zip this code can read. A read error is
+      thrown (ReadError): it is no verdict on the file. */
   async function zipIndex(file) {
     try {
-      const size = file.size, tailLen = Math.min(size, 65557), tail = await bytesOf(file.slice(size - tailLen));
+      const size = file.size, tailLen = Math.min(size, 65557), tail = await readBytes(file.slice(size - tailLen));
       let e = -1;                                               // the last end record in the tail, as unzip tools take it
       for (let i = tail.length - 22; i >= 0; i--) if (u32(tail, i) === 0x06054b50) { e = i; break; }
       if (e < 0) return null;
@@ -343,7 +407,7 @@
       if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {
         const l = e - 20;
         if (l < 0 || u32(tail, l) !== 0x07064b50) return null;
-        const r = await bytesOf(file.slice(u64(tail, l + 8), u64(tail, l + 8) + 56));
+        const r = await readBytes(file.slice(u64(tail, l + 8), u64(tail, l + 8) + 56));
         if (r.length < 56 || u32(r, 0) !== 0x06064b50) return null;
         count = u64(r, 32); cdSize = u64(r, 40); cdOff = u64(r, 48);
       } else {
@@ -352,7 +416,7 @@
         cdOff += shift;
       }
       if (cdOff + cdSize > size || cdSize > 64 * 1048576) return null;
-      const cd = await bytesOf(file.slice(cdOff, cdOff + cdSize)), out = new Map();
+      const cd = await readBytes(file.slice(cdOff, cdOff + cdSize)), out = new Map();
       let p = 0;
       for (let n = 0; n < count; n++) {
         if (p + 46 > cd.length || u32(cd, p) !== 0x02014b50) return null;
@@ -375,22 +439,26 @@
         p += 46 + nameLen + extraLen + commentLen;
       }
       return out;
-    } catch (e) { return null; }
+    } catch (e) { if (e instanceof ReadError) throw e; return null; }
   }
 
-  /** the bytes of one entry (stored or deflated, not encrypted, CRC checked), or null */
+  /** the bytes of one entry (stored or deflated, not encrypted, CRC checked), or null; a read error is thrown.
+      The packed bytes are read first: a read error inside a DecompressionStream comes out as a TypeError, the same
+      as broken data, and could not be told apart. */
   async function zipRead(file, ent) {
     try {
       if (ent.flags & 1 || (ent.method !== 0 && ent.method !== 8)) return null;
-      const h = await bytesOf(file.slice(ent.offset, ent.offset + 30));
+      if (ent.csize > ent.usize + Math.floor(ent.usize / 1024) + 64) return null;   // more than a zip tool needs: never read (5.2, step 7)
+      const h = await readBytes(file.slice(ent.offset, ent.offset + 30));
       if (h.length < 30 || u32(h, 0) !== 0x04034b50) return null;
       const start = ent.offset + 30 + u16(h, 26) + u16(h, 28);
-      const packed = file.slice(start, start + ent.csize);
-      if (packed.size !== ent.csize) return null;
+      if (start + ent.csize > file.size) return null;
+      const packed = await readBytes(file.slice(start, start + ent.csize));
+      if (packed.length !== ent.csize) return null;
       let data;
-      if (ent.method === 0) data = await bytesOf(packed);
+      if (ent.method === 0) data = packed;
       else {
-        const reader = packed.stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+        const reader = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
         const parts = []; let total = 0;
         for (;;) {
           const { done, value } = await reader.read();
@@ -403,7 +471,7 @@
         for (const part of parts) { data.set(part, o); o += part.length; }
       }
       return data.length === ent.usize && crc32(data) === ent.crc ? data : null;
-    } catch (e) { return null; }
+    } catch (e) { if (e instanceof ReadError) throw e; return null; }
   }
 
   class Sniff {
@@ -470,18 +538,42 @@
   async function fileOf(dir, name) {
     try { return await (await dir.getFileHandle(name)).getFile(); } catch (e) { if (missing(e)) return null; throw e; }
   }
+  /** true when the folder holds an entry of this name, a file or a folder (as Python's exists()) */
+  async function there(dir, name) {
+    for (const get of ['getFileHandle', 'getDirectoryHandle']) {
+      try { await dir[get](name); return true; } catch (e) { if (!missing(e)) throw e; }
+    }
+    return false;
+  }
   /** write a file whole: the browser writes beside it and swaps it in when it is closed */
   async function write(dir, name, data) {
     const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
     try { await w.write(data); await w.close(); } catch (e) { try { await w.abort(); } catch (e2) { /* closed already */ } throw e; }
   }
-  /** a JSON file of the format, checked: the object, null when the file is missing; TbError otherwise */
+  /** errors a write gets when another program holds the file (Windows refuses the swap) or another writer has it
+      (the browser refuses): section 2's "try again at the next look" */
+  const REFUSED = ['NoModificationAllowedError', 'InvalidModificationError', 'InvalidStateError', 'UnknownError'];
+  const refused = (e) => !!e && REFUSED.includes(e.name);
+  const settings = { finalPatience: 2 };      // seconds a final status keeps trying (a reader holds up to 0.5 s)
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  /** write(), tried again for `patience` seconds while the write is refused */
+  async function writePatient(dir, name, data, patience) {
+    const end = Date.now() + patience * 1000;
+    for (;;) {
+      try { await write(dir, name, data); return; } catch (e) { if (!refused(e) || Date.now() >= end) throw e; }
+      await sleep(50);
+    }
+  }
+  /** a JSON file of the format, checked: the object, null when the file is missing; TbError when it is broken. A
+      read error is thrown as it is (not a TbError): the file cannot be read right now, which says nothing about it
+      (section 2). */
   async function readDoc(dir, name, kind) {
     const f = await fileOf(dir, name);
     if (!f) return null;
     if (f.size > MAX_JSON) throw new TbError('json', `${name} is larger than 1 MiB`);
+    const bytes = await bytesOf(f);
     let doc;
-    try { doc = parseJson(await bytesOf(f)); } catch (e) { throw new TbError('json', `${name} ${e.message}`); }
+    try { doc = parseJson(bytes); } catch (e) { throw new TbError('json', `${name} ${e.message}`); }
     const why = kind === 'tool' ? manifestProblem(doc) : docProblem(doc, kind);
     if (why) throw new TbError(why.includes('is version') ? 'version' : 'json', `${name}: ${why}`);
     return doc;
@@ -542,7 +634,11 @@
         tool; TbError 'version' / 'json' when its manifest cannot be used. */
     async tool(id) {
       const t = await this._tool(id);
-      const manifest = t && await readDoc(t, 'toolbox.json', 'tool');
+      let manifest;
+      try { manifest = t && await readDoc(t, 'toolbox.json', 'tool'); } catch (e) {
+        if (e instanceof TbError) throw e;
+        throw new TbError('not-complete', `the manifest of ${id} cannot be read right now (${e && e.name})`);
+      }
       if (!manifest) return null;
       if (manifest.id !== id) throw new TbError('json', `the manifest in ${id} names another tool`);
       let open = false;
@@ -550,21 +646,23 @@
       return { manifest, open };
     }
 
-    /** every tool of the folder with a usable manifest: [{ manifest, open }] */
-    async all() {
+    /** every tool of the folder with a usable manifest: [{ manifest, open }]. With strict = true a manifest that
+        cannot be read right now throws TbError 'not-complete' instead of being skipped (as types() needs it). */
+    async all(strict = false) {
       const out = [];
       for (const [name, h] of await entries(this.tools)) {
         if (h.kind !== 'directory' || !isToolId(name)) continue;
-        try { const t = await this.tool(name); if (t) out.push(t); } catch (e) { /* skip a broken one */ }
+        try { const t = await this.tool(name); if (t) out.push(t); } catch (e) { if (strict && !(e instanceof TbError && e.code !== 'not-complete')) throw e; }   // skip a broken one
       }
       return out;
     }
 
     /** the built-in types followed by every tool's own, ordered by id; a type two tools define differently is left out
-        (the order of the keys is no difference) */
+        (the order of the keys is no difference). TbError 'not-complete' when a manifest cannot be read right now:
+        without it a tool's own type would look unknown. */
     async types() {
       const own = new Map(), clash = new Set();
-      for (const { manifest } of await this.all()) for (const t of manifest.types || []) {
+      for (const { manifest } of await this.all(true)) for (const t of manifest.types || []) {
         if (own.has(t.id) && canonical(own.get(t.id)) !== canonical(t)) clash.add(t.id);
         if (!own.has(t.id)) own.set(t.id, t);
       }
@@ -595,14 +693,14 @@
       if (!act) throw new TbError('no-action', `${tool.manifest.name} has no action ${action}`);
       const types = await this.types(), listed = [], seen = new Set();
       for (const f of files) {
-        const name = f.name, blob = f.blob || f, why = nameProblem(name);
-        if (why || seen.has(name.toLowerCase())) throw new TbError('bad-name', `the file name '${name}' ${why || 'is there twice'}`);
-        seen.add(name.toLowerCase());
+        const name = f.name.normalize('NFC'), blob = f.blob || f, why = nameProblem(name);   // names are NFC (3.3)
+        if (why || seen.has(capitals(name))) throw new TbError('bad-name', `the file name '${name}' ${why || 'is there twice'}`);
+        seen.add(capitals(name));
         const { type } = await detectType(blob, types, name);
         if (!act.accepts.includes(type)) throw new TbError('wrong-type', `${tool.manifest.name} does not accept ${type} for ${act.label} (${name})`);
         listed.push({ name, type, size: blob.size, blob });
       }
-      const job = newJobId(), inbox = await sub(await this._tool(to), 'inbox', true), folder = await sub(inbox, job, true);
+      const job = newJobId(), inbox = await sub(await this._tool(to), 'inbox', true), folder = await sub(inbox, job, true);   // makes a missing inbox (6.2)
       const total = listed.reduce((s, f) => s + f.size, 0); let done = 0;
       for (const f of listed) {
         const w = await (await folder.getFileHandle(f.name, { create: true })).createWritable();
@@ -644,21 +742,29 @@
       if (!inbox) return out;
       for (const [name, h] of await entries(inbox)) {
         if (h.kind !== 'directory' || !isJobId(name)) continue;
-        if (await fileOf(h, 'job.json') && !await fileOf(h, 'status.json')) out.push(name);
+        if (await fileOf(h, 'job.json') && !await there(h, 'status.json')) out.push(name);
       }
       return out;
     }
 
-    /** Jobs an earlier run left: those of my inbox whose status is waiting or working, as [{ id, status }].
-        A tool looks once, at its start (6.3). */
-    async unfinished() {
+    async _status(jobId) {
+      const folder = await this._job(this.me, jobId);
+      if (!folder) return null;
+      try { return await readDoc(folder, 'status.json', 'status'); } catch (e) { return null; }   // half there: next time
+    }
+
+    /** Jobs left behind: those of my inbox whose status is waiting or working and has not been updated for 5
+        minutes, as [{ id, status }] – a run that closed or crashed, never a job another open copy holds. Take up
+        each one this copy can do with takeUp(); one only another copy can do is left alone, unwritten, however old.
+        Look at start and about once a minute (6.3). */
+    async unfinished(at = Date.now()) {
       const t = await this._tool(this.me), inbox = t && await sub(t, 'inbox'), out = [];
       if (!inbox) return out;
       for (const [name, h] of await entries(inbox)) {
         if (h.kind !== 'directory' || !isJobId(name)) continue;
         let st = null;
         try { st = await readDoc(h, 'status.json', 'status'); } catch (e) { /* half there: next time */ }
-        if (st && !FINAL.includes(st.state)) out.push({ id: name, status: st });
+        if (isLeft(st, at)) out.push({ id: name, status: st });
       }
       return out;
     }
@@ -667,17 +773,49 @@
         create a file exclusively, so call this inside exclusively(). */
     async claim(jobId, state = 'waiting', extra = {}) {
       const folder = await this._job(this.me, jobId);
-      if (!folder || await fileOf(folder, 'status.json')) return false;
-      await this.writeStatus(jobId, state, extra);
-      return true;
+      if (!folder || await there(folder, 'status.json')) return false;
+      return this.writeStatus(jobId, state, extra);
+    }
+
+    /** the status a job take() refused gets: failed with the error's code, or cancelled when the sender cancelled
+        it before it was taken (6.3); only when the job has no status yet */
+    async refuse(jobId, err) {
+      if (err.code === 'cancelled') return this.claim(jobId, 'cancelled', { text: err.message });
+      return this.claim(jobId, 'failed', { code: err.code, text: err.message });
+    }
+
+    /** Take up a job left behind (6.3): only when its status is still waiting or working and still 5 minutes old,
+        read again just before. Call it inside exclusively().
+        `mine`: for a tool that runs as several copies of which only one can do a given job (a reply for a house
+        only one copy holds). It gets the job's job.json (it may be async) and says whether this copy can do it;
+        when it says no – or job.json cannot be read – nothing is written and false is returned: the job stays for
+        the copy that can, and is cleaned up after 30 days when none ever does (7.4). */
+    async takeUp(jobId, state, extra = {}, at = Date.now(), mine = null) {
+      const seen = await this._status(jobId);
+      if (!isLeft(seen, at)) return false;
+      if (mine) {
+        const folder = await this._job(this.me, jobId);
+        let job = null;
+        try { job = folder && await readDoc(folder, 'job.json', 'job'); } catch (e) { job = null; }
+        if (!job || !await mine(job)) return false;
+        const again = await this._status(jobId);              // mine() may take a while: another copy may have taken it up
+        if (!again || canonical(again) !== canonical(seen)) return false;
+      }
+      return this.writeStatus(jobId, state, extra);
     }
 
     /** Check a job of my inbox as 6.3 says: { job, files: [{ name, type, file }] }. Throws TbError with the
-        status code to write ('bad-job', 'unknown-action', 'wrong-type'), or 'not-complete' when a file is still
-        being written (try again shortly). */
+        status code to write ('bad-job', 'unknown-action', 'wrong-type'), or 'not-complete' when job.json is not
+        there yet or empty (a browser makes it empty first, 6.2), or it or a file cannot be read right now (try again
+        at the next look). */
     async take(manifest, jobId) {
       const folder = await this._job(this.me, jobId);
       if (!folder) throw new TbError('bad-job', 'the job is gone');
+      let hasJob, cancel;
+      try { hasJob = await fileOf(folder, 'job.json'); cancel = hasJob && await fileOf(folder, 'cancel.json'); } catch (e) { throw new TbError('not-complete', `job.json cannot be read right now (${e.name})`); }
+      if (!hasJob) throw new TbError('not-complete', 'no job.json yet');
+      if (hasJob.size === 0) throw new TbError('not-complete', 'job.json is empty: still being written');   // 6.2: a browser's writer makes it empty first
+      if (cancel) throw new TbError('cancelled', 'Cancelled by the sender before it was taken');   // 6.3 step 2
       let job;
       try { job = await readDoc(folder, 'job.json', 'job'); } catch (e) {
         if (e instanceof TbError) throw new TbError('bad-job', e.message);
@@ -685,21 +823,22 @@
       }
       if (!job) throw new TbError('not-complete', 'no job.json yet');
       if (job.job !== jobId || job.to !== this.me || job.from === job.to) throw new TbError('bad-job', "the job is not for this tool, or its id is not its folder's name");
+      if ('reply_to' in job && (job.reply_to.tool !== job.from || 'return' in job)) throw new TbError('bad-job', 'a reply comes from the tool that did the job and asks for no reply itself');
       const act = manifest.actions.find(a => a.id === job.action);
       if (!act) throw new TbError('unknown-action', `${manifest.name} has no action ${job.action}`);
       const types = await this.types(), files = [], seen = new Set();
       for (const f of job.files) {
         const why = nameProblem(f.name);
-        if (why || seen.has(f.name.toLowerCase())) throw new TbError('bad-job', `the file name '${f.name}' ${why || 'is listed twice'}`);
-        seen.add(f.name.toLowerCase());
+        if (why || seen.has(capitals(f.name))) throw new TbError('bad-job', `the file name '${f.name}' ${why || 'is listed twice'}`);
+        seen.add(capitals(f.name));
         let file = null;
         try { file = await (await folder.getFileHandle(f.name)).getFile(); } catch (e) {
           if (e.name === 'TypeMismatchError') throw new TbError('bad-job', `${f.name} is not a plain file`);
           if (e.name === 'TypeError') throw new TbError('bad-job', `the file name '${f.name}' cannot be used on this system`);
           if (e.name !== 'NotFoundError') throw new TbError('not-complete', `${f.name} cannot be read right now (${e.name})`);
         }
-        if (!file || file.size < f.size) throw new TbError('not-complete', `${f.name} is not complete yet`);
-        if (file.size !== f.size) throw new TbError('bad-job', `${f.name} is larger than job.json says`);
+        if (!file) throw new TbError('bad-job', `${f.name} is missing`);        // job.json is written last: it never comes
+        if (file.size !== f.size) throw new TbError('bad-job', `${f.name} is ${file.size} bytes, job.json says ${f.size}`);
         let type;
         try { ({ type } = await detectType(file, types, f.name)); } catch (e) { throw new TbError('not-complete', `${f.name} cannot be read right now (${e.name})`); }
         if (type !== f.type) throw new TbError('wrong-type', `${f.name} is ${type}, not ${f.type}`);
@@ -709,45 +848,108 @@
       return { job, files };
     }
 
-    /** write the status of a job of my inbox (7.1): state, and optional fraction, text, code, reply */
+    /** Write the status of a job of my inbox (7.1): state, and optional fraction, text, code, reply. A failed job
+        always has a code ('error' when none is given). A final status is never written over: it is read just before,
+        and false returned when it is final already.
+        Another program may hold status.json (Windows refuses the write, section 2). A status that is not final
+        (waiting, working) is then not written now: false, and the next update writes it – a job never stops for
+        it. A final status keeps trying for 2 seconds, then throws: write it again at the next look. The same when
+        status.json cannot be read right now (it might be final): not final – false; final – the read error. */
     async writeStatus(jobId, state, extra = {}) {
       const folder = await this._job(this.me, jobId);
-      if (!folder) return;
+      if (!folder) return false;
+      let old = null;
+      if (await sub(folder, 'status.json')) {                  // a folder of that name: cannot be read or written, as in Python
+        if (FINAL.includes(state)) throw new TbError('not-complete', 'status.json is a folder and cannot be written');
+        return false;
+      }
+      try { old = await readDoc(folder, 'status.json', 'status'); } catch (e) {
+        if (!(e instanceof TbError)) { if (FINAL.includes(state)) throw e; return false; }   // cannot be read now: it may be final (2)
+      }
+      if (old && FINAL.includes(old.state)) return false;
       const doc = { format: 'toolbox-status', version: VERSION, job: jobId, state, updated: now() };
-      for (const k of ['fraction', 'text', 'code', 'reply']) if (extra[k] !== undefined && extra[k] !== null) doc[k] = k === 'text' ? [...extra[k]].slice(0, 200).join('') : extra[k];
-      await write(folder, 'status.json', toJson(doc));
+      const more = state === 'failed' && (extra.code === undefined || extra.code === null) ? { ...extra, code: 'error' } : extra;
+      for (const k of ['fraction', 'text', 'code', 'reply']) if (more[k] !== undefined && more[k] !== null) doc[k] = k === 'text' ? oneLine(more[k]) : more[k];
+      if (FINAL.includes(state)) { await writePatient(folder, 'status.json', toJson(doc), settings.finalPatience); return true; }
+      try { await writePatient(folder, 'status.json', toJson(doc), 0.25); } catch (e) { if (refused(e)) return false; throw e; }
+      return true;
     }
 
     async wantsCancel(jobId) { const folder = await this._job(this.me, jobId); return !!folder && !!await fileOf(folder, 'cancel.json'); }
 
     /** 7.2: send the result back as a job when the first job asked for it, then write its status 'done'.
-        Returns the reply job's id, or null when the result stays here. */
+        Returns the reply job's id, or null when the result stays here. Throws, with nothing written, when the
+        sender's manifest or a result file cannot be read right now: call it again later. When the status 'done' cannot be written
+        right now (see writeStatus), the error carries the reply's id as .reply and .text: write the status again
+        with them; never send twice. */
     async sendReply(job, files, text) {
       let reply = null;
       if ('return' in job && files.length && await this._tool(job.from)) {
-        try { reply = await this.send({ to: job.from, action: job.return, files, title: job.title, replyTo: { tool: this.me, job: job.job } }); } catch (e) { text = `Done, but the result could not be sent back: ${e.message}`; }
+        try { reply = await this.send({ to: job.from, action: job.return, files, title: job.title, replyTo: { tool: this.me, job: job.job } }); } catch (e) {
+          if (!(e instanceof TbError) || e.code === 'not-complete') throw e;   // cannot be read right now: nothing written, call again later
+          text = `Done, but the result could not be sent back: ${e.message}`;
+        }
       }
-      await this.writeStatus(job.job, 'done', { text, reply });
+      try { await this.writeStatus(job.job, 'done', { text, reply }); } catch (e) { if (e && typeof e === 'object') { e.reply = reply; e.text = text; } throw e; }
       return reply;
     }
 
-    /** Delete a job folder: a reply I took in, or a job I sent whose final status I have read (7.4). false when
-        the system would not let it go right now (another program reads it): try again at the next look. */
+    /** Clean up my inbox (7.4): a job a day after its final status, any job 30 days after it was created; a folder
+        whose job.json is missing or cannot be read is dated by its newest file, one without files is left alone. */
+    async clean(at = Date.now()) {
+      const t = await this._tool(this.me), inbox = t && await sub(t, 'inbox');
+      if (!inbox) return;
+      const doc = async (h, name, kind) => { try { return await readDoc(h, name, kind); } catch (e) { if (e instanceof TbError) return null; throw e; } };
+      for (const [name, h] of await entries(inbox)) {
+        if (h.kind !== 'directory' || !isJobId(name)) continue;
+        let age = null, final = false;
+        try {
+          const st = await doc(h, 'status.json', 'status'), job = st && FINAL.includes(st.state) ? null : await doc(h, 'job.json', 'job');
+          if (st && FINAL.includes(st.state)) { age = at - Date.parse(st.updated); final = true; }
+          else if (job) age = at - Date.parse(job.created);
+          else {
+            let newest = null;
+            for (const [, f] of await entries(h)) if (f.kind === 'file') newest = Math.max(newest === null ? 0 : newest, (await f.getFile()).lastModified);
+            if (newest !== null) age = at - newest;
+          }
+        } catch (e) { continue; }                                   // cannot be read right now: next time
+        if (age !== null && (age > 30 * DAY || (final && age > DAY))) await this.remove(this.me, name);
+      }
+    }
+
+    /** Delete a job folder: a reply I took in, or a job I sent whose final status I have read (7.4) – job.json
+        first, so a folder half deleted is no job, never one whose files are missing. false when the system would
+        not let it go right now (another program reads it): try again at the next look. */
     async remove(tool, jobId) {
       const t = await this._tool(tool), inbox = t && await sub(t, 'inbox');
       if (!inbox || !isJobId(jobId)) return true;
-      try { await inbox.removeEntry(jobId, { recursive: true }); return true; } catch (e) { return missing(e); }
+      try {
+        const folder = await sub(inbox, jobId);
+        if (!folder) return true;
+        try { await folder.getFileHandle('job.json'); await folder.removeEntry('job.json'); } catch (e) { if (!missing(e)) throw e; }   // a folder of that name goes with the rest
+        await inbox.removeEntry(jobId, { recursive: true });
+        return true;
+      } catch (e) { return missing(e); }
     }
   }
 
   /** Open a picked folder as the Toolbox folder for the tool `me`. TbError 'not-toolbox' when it holds no
-      toolbox-folder.json, 'version' when it is of another version. A web tool never makes the folder: a page cannot
+      toolbox-folder.json, 'version' when it is of another version, 'not-complete' when it is there but cannot be
+      read right now (another program holds it, or it is empty: being written) – try again shortly. A web tool never makes the folder: a page cannot
       see where the folder lies (FORMAT.md 2). `create` is for the trial page (true: an empty folder named "Toolbox"
       becomes one) and for tests ('any': an empty folder of any name). */
   async function open(root, me, create = false) {
     if (!isToolId(me)) throw new TbError('json', `${me} is not a tool id`);
     let marker;
-    try { marker = await readDoc(root, FOLDER_FILE, 'folder'); } catch (e) { throw new TbError(e.code === 'version' ? 'version' : 'not-toolbox', e.message); }
+    try {
+      const f = await fileOf(root, FOLDER_FILE);
+      if (f && f.size === 0) throw new TbError('not-complete', `${FOLDER_FILE} is empty: being written`);
+      marker = f && await readDoc(root, FOLDER_FILE, 'folder');
+    } catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;     // the permission is gone: ask again
+      if (!(e instanceof TbError)) throw new TbError('not-complete', `${FOLDER_FILE} cannot be read right now (${e && e.name})`);
+      throw e.code === 'version' || e.code === 'not-complete' ? e : new TbError('not-toolbox', e.message);
+    }
     if (!marker) {
       const empty = (await entries(root)).filter(([n]) => !n.endsWith('.crswap')).length === 0;
       const named = create === 'any' || root.name.toLowerCase() === 'toolbox';
@@ -759,6 +961,14 @@
     return box;
   }
 
+  /** true when a waiting or working status has not been updated for 5 minutes: nobody holds the job any more, and a
+      copy of the receiving tool may take it up (6.3). A copy that keeps a job writes its status every 2 minutes. */
+  function isLeft(status, at = Date.now()) {
+    if (!status || (status.state !== 'waiting' && status.state !== 'working')) return false;
+    const seen = Date.parse(status.updated);
+    return Number.isNaN(seen) || at - seen > STALLED * 1000;
+  }
+
   /** true when a working status has not been updated for 5 minutes: only then say that nothing has been heard.
       A busy tool cannot write, so a fresh 'working' is believed whatever alive.json says (6.4). */
   function stalled(status, at = Date.now()) {
@@ -768,8 +978,8 @@
   }
 
   global.ToolboxFolder = {
-    VERSION, TYPES, FINAL, TbError, stalled, supported, remembered, remember, forget, pick, permission, open,
-    detectType, nameProblem, timeProblem, patternProblem, ruleProblem, typeProblem, docProblem, manifestProblem,
-    parseJson, toJson, now, newJobId, isToolId, isJobId, crc32,
+    VERSION, TYPES, FINAL, TbError, stalled, isLeft, supported, remembered, remember, forget, pick, permission, open,
+    detectType, nameProblem, capitals, timeProblem, patternProblem, ruleProblem, typeProblem, docProblem, manifestProblem,
+    parseJson, toJson, now, newJobId, isToolId, isJobId, crc32, settings,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
