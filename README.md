@@ -11,7 +11,7 @@ How tools on one PC find each other and hand files to each other – with no app
 
 First use: **House Planner** sends a house scene to **Fresing Render** and gets the baked light back with one button
 and no Save or Open dialog. The files themselves (`.hpscene`, `.hpbake`) are described by
-[`house-scene-format`](https://github.com/smholte/house-scene-format); this format only carries them.
+[`house-scene-format`](https://github.com/Fresing-nl/house-scene-format); this format only carries them.
 
 This is step D of a larger plan: first the format (this repository), then a small background app that adds a
 drop popup and routes, then a toolbox window. All three read the same folder.
@@ -36,7 +36,8 @@ Everything here is **public and made up**.
 The trial page checks, in your own Chrome or Edge, that a page can hand a file over through the Toolbox folder and
 get a result back – and whether the browser still knows the folder the next day.
 
-1. Open **https://smholte.github.io/toolbox-format/trial/** in Chrome or Edge.
+1. Open **https://fresing-nl.github.io/toolbox-format/trial/** in Chrome or Edge.
+   The page moved on 1 Dec 2026: a browser that used the old address asks for the folder once more.
 2. Follow the four numbered boxes on the page. For box 2 the page opens a second tab that plays Fresing Render.
    The first time you make an empty folder `Toolbox` in your user folder and tell the page to set it up (later
    Fresing Render makes that folder).
@@ -63,7 +64,7 @@ code is 1 when there is an error. Python 3.11 or newer.
 names, paths over 260 characters, names that Windows may treat as the same). It works only inside a new folder
 `C:\Users\<name>\Toolbox-check`, deletes it at the end and changes nothing else.
 
-1. Open <https://github.com/smholte/toolbox-format/blob/main/tools/windows-checks.ps1>, click the
+1. Open <https://github.com/Fresing-nl/toolbox-format/blob/main/tools/windows-checks.ps1>, click the
    **Download raw file** button (top right of the file, the arrow pointing down) and save it in `Downloads`.
 2. Press the Windows key, type `powershell`, click **Windows PowerShell** (not "as administrator").
 3. Paste this line and press Enter (`-ExecutionPolicy Bypass` lifts Windows' block on scripts for this one run only):
