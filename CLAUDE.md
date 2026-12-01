@@ -1,10 +1,10 @@
 # CLAUDE.md – toolbox format
-Project rules and tasks: `github.com/smholte/ToolBox` (`CLAUDE.md`, `TASKS.md`).
+Project rules and tasks: `github.com/Fresing-nl/ToolBox` (`CLAUDE.md`, `TASKS.md`).
 
 How tools on one PC find each other and hand files to each other. Read `README.md`, then `FORMAT.md`.
 First users: **House Planner** (`smholte/house-planner` public, `smholte/house-planner-dev` private) and
-**Fresing Render** (`smholte/CAD-render-animation`). The files they exchange are described by
-`smholte/house-scene-format`; this repository only describes how files travel.
+**Fresing Render** (`Fresing-nl/CAD-render-animation`). The files they exchange are described by
+`Fresing-nl/house-scene-format`; this repository only describes how files travel.
 
 ## Rules
 
@@ -58,7 +58,7 @@ GitHub runs the same at every push (`.github/workflows/check.yml`).
 - More places where the two languages differ, all now ruled out or pinned: a bare `.` (JavaScript's skips `\r`),
   `\s` on control characters (Python needs `re.ASCII`), `{,3}` (a count in Python, plain text in JavaScript), `a*+`
   (possessive in Python 3.11+, an error in JavaScript), and a time offset `+01:60` (Python reads it).
-- Chrome's permission for a folder belongs to the site (`https://smholte.github.io`), not to one page under it.
+- Chrome's permission for a folder belongs to the site (`https://fresing-nl.github.io`), not to one page under it; a move of the Pages address loses it (1 Dec 2026).
 - From the first review: a rule must be one **every kind of tool can follow**. A page cannot see where a folder is,
   cannot create a file exclusively, cannot write while it closes, cannot tell a link, and may ask for permission
   only from a click; Blender cannot write while a bake step runs; Windows will not replace a file that is open

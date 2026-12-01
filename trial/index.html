@@ -120,7 +120,7 @@ const ROLE = params.get('role') === 'receiver' ? 'receiver' : 'sender';
 const OPFS = params.has('opfs');               // automatic tests: the browser's private file system instead of a picked folder
 const SENDER = 'nl.fresing.trial.sender', RECEIVER = 'nl.fresing.trial.receiver';
 const ME = ROLE === 'sender' ? SENDER : RECEIVER, PEER = ROLE === 'sender' ? RECEIVER : SENDER;
-const URL_HERE = 'https://smholte.github.io/toolbox-format/trial/';
+const URL_HERE = 'https://fresing-nl.github.io/toolbox-format/trial/';
 const MANIFESTS = {
   [SENDER]: { format: 'toolbox-tool', version: tb.VERSION, id: SENDER, name: 'Trial: House Planner side', app_version: '0.1', kind: 'web', url: URL_HERE,
     description: 'Test page of the toolbox format. Safe to delete.',
